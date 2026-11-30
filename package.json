@@ -1,6 +1,6 @@
 {
   "name": "framework_sdk_cli",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "Workers-World Agent CLI 基建：进程信封、门户 runPortal、confirm、WorkerIo 映射（无业务命令）",
   "type": "module",
   "license": "UNLICENSED",
@@ -78,5 +78,9 @@
   },
   "engines": {
     "node": ">=20.12.0"
+  },
+  "overrides": {
+    "@vitest/mocker": "4.1.12",
+    "esbuild": "0.28.1"
   }
 }
