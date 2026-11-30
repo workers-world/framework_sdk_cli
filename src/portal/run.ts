@@ -128,7 +128,7 @@ async function finish(
     });
     // agent 移交：交互 TTY + 非成功（exit != 0 或有 warnings）时问一次；--json/测试/非 TTY 静默
     const out = opts.stdout ?? process.stdout;
-    const interactive = !json && !!(out as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
+    const interactive = !json && (out as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
     if (!opts.noExit && interactive && shouldPromptAgent(result)) {
         let workspaceRoot: string | null = null;
         try {
