@@ -15,6 +15,8 @@ import {
 } from '../envelope/index.js';
 import { ensureDotEnvLoaded } from '../http/index.js';
 import { DEFAULT_SEARCH_LIMIT, searchTools } from '../search/index.js';
+import { resolveWorkspaceRoot, workspaceExtraRootStarts } from '../workspace/index.js';
+import { promptAndHandoff, shouldPromptAgent } from './agent-packet.js';
 import { buildCommandHelp, commandSchema } from './command-meta.js';
 import { getPortalChecks } from './discover-registry.js';
 import { getExtraChecks, getPortalHooks, getPortalUpdateHandler } from './hooks.js';
@@ -124,6 +126,19 @@ async function finish(
         stdout: opts.stdout,
         stderr: opts.stderr,
     });
+    // agent 移交：交互 TTY + 非成功（exit != 0 或有 warnings）时问一次；--json/测试/非 TTY 静默
+    const out = opts.stdout ?? process.stdout;
+    const interactive = !json && !!(out as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
+    if (!opts.noExit && interactive && shouldPromptAgent(result)) {
+        let workspaceRoot: string | null = null;
+        try {
+            workspaceRoot =
+                resolveWorkspaceRoot({ extraStarts: workspaceExtraRootStarts() }) || null;
+        } catch {
+            workspaceRoot = null;
+        }
+        await promptAndHandoff(result, { workspaceRoot, stdout: out });
+    }
     if (!opts.noExit) {
         process.exit(result.meta.exit_code);
     }
