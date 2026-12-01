@@ -54,6 +54,21 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
             lines.push(`  - ${typeof w === 'string' ? w : JSON.stringify(w)}`);
         }
     }
+    // passthrough 工具的关键输出走文本流，信封 data 带尾部——对 agent 这是第一手证据
+    const data = (envelope.data ?? {}) as { outputTail?: unknown; errorTail?: unknown };
+    const tailSection = (label: string, tail: unknown) => {
+        if (typeof tail !== 'string' || tail.trim() === '') {
+            return;
+        }
+        lines.push(`- ${label}（尾部）:`);
+        lines.push('```text');
+        for (const l of tail.replace(/\n+$/, '').split('\n')) {
+            lines.push(l);
+        }
+        lines.push('```');
+    };
+    tailSection('命令输出 stdout', data.outputTail);
+    tailSection('命令输出 stderr', data.errorTail);
     if (envelope.data !== undefined && envelope.data !== null) {
         let data = JSON.stringify(envelope.data, null, 2);
         if (data.length > 8 * 1024) {
@@ -79,32 +94,65 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 }
 
 /**
- * 移交：agent_cmd 配置了 → 模板拉起（{prompt} 替换为包；stdio inherit 交互接管）；
- * 否则剪贴板 + stdout 打印。返回实际走到的通道。
+ * 已知本地 agent CLI 探测表（薄适配：显式 .ww-agent.json agent_cmd 覆盖；探测按 PATH 顺序取首个）。
+ */
+const KNOWN_AGENTS: Array<{ cmd: string; template: string }> = [
+    { cmd: 'opencode', template: "opencode run '{prompt}'" },
+    { cmd: 'cursor-agent', template: "cursor-agent -p '{prompt}'" },
+    { cmd: 'claude', template: "claude -p '{prompt}'" },
+];
+
+/** 探测本机可用 agent：显式配置 > 已知 CLI > null（剪贴板 fallback） */
+export function detectAgentCmd(
+    explicit: string | null,
+    probe: (cmd: string) => boolean = (c) =>
+        spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).status === 0,
+): { template: string; via: 'config' | 'detected' } | null {
+    if (explicit) {
+        return { template: explicit, via: 'config' };
+    }
+    for (const a of KNOWN_AGENTS) {
+        if (probe(a.cmd)) {
+            return { template: a.template, via: 'detected' };
+        }
+    }
+    return null;
+}
+
+/**
+ * 移交：agent_cmd（显式配置 > 本机探测）→ 模板拉起（{prompt} 替换为包；stdio inherit 交互接管）；
+ * 无可拉起的 agent → 剪贴板 + stdout 打印（fallback）。
  * @param {string} packet
- * @param {string | null} agentCmd
- * @param {{ stdout?: NodeJS.WriteStream }} [io]
+ * @param {string | null} explicitAgentCmd
+ * @param {{ stdout?: { write(s: string): boolean }; probe?: (cmd: string) => boolean }} [io]
  */
 export function handoffPacket(
     packet: string,
-    agentCmd: string | null,
-    io: { stdout?: { write(s: string): boolean } } = {},
-): 'agent' | 'clipboard' | 'stdout' {
+    explicitAgentCmd: string | null,
+    io: {
+        stdout?: { write(s: string): boolean };
+        probe?: (cmd: string) => boolean;
+    } = {},
+): { channel: 'agent'; via: 'config' | 'detected' } | { channel: 'clipboard' | 'stdout' } {
     const out = io.stdout ?? process.stdout;
-    if (agentCmd) {
+    const agent = detectAgentCmd(explicitAgentCmd, io.probe);
+    if (agent) {
         const tmp = join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), 'packet.txt');
         writeFileSync(tmp, packet, 'utf8');
-        const cmd = agentCmd.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
+        const cmd = agent.template.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
+        out.write(
+            `\n（${agent.via === 'config' ? 'agent_cmd 配置' : `探测到本地 ${cmd.split(' ')[0]}`}，拉起 agent 处理…）\n`,
+        );
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
-        return 'agent';
+        return { channel: 'agent', via: agent.via };
     }
     const copy = spawnSync('pbcopy', [], { input: packet });
     if (copy.status === 0) {
-        out.write('\n（反馈包已复制到剪贴板，粘贴给你的 agent 即可）\n');
-        return 'clipboard';
+        out.write('\n（未检测到本地 agent CLI；反馈包已复制到剪贴板，粘贴给你的 agent 即可）\n');
+        return { channel: 'clipboard' };
     }
     out.write(`\n（剪贴板不可用；反馈包如下，手动复制）\n\n${packet}\n`);
-    return 'stdout';
+    return { channel: 'stdout' };
 }
 
 /**

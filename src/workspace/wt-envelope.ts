@@ -46,7 +46,7 @@ export function runJsonData(
     exitCode: number,
     argv: string[],
     skip: string[],
-    extra?: { signal?: string; error?: string },
+    extra?: { signal?: string; error?: string; outputTail?: string; errorTail?: string },
 ): Record<string, unknown> {
     return {
         ok: exitCode === 0,

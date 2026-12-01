@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT, errorEnvelope, okEnvelope } from '../../src/envelope/index.js';
 import {
     AGENT_CONFIG_FILENAME,
+    detectAgentCmd,
     handoffPacket,
     readAgentCmd,
     renderAgentPacket,
@@ -84,17 +85,52 @@ describe('agent-packet', () => {
         expect(readAgentCmd(root)).toBeNull();
     });
 
+    it('renderAgentPacket: passthrough 输出尾部（output_tail）优先于 data JSON 渲染', () => {
+        const failed = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
+            code: 'SCRIPT_FAILED',
+            message: 'exit 1',
+        });
+        failed.data = {
+            id: 'pull',
+            exitCode: 1,
+            skip: ['agent-release-kit'],
+            outputTail:
+                'FAIL: audit-log-worker: merge conflict with origin/dev_00_06_00\nFAIL: rev1: merge conflict\n',
+        };
+        const packet = renderAgentPacket(failed, null);
+        expect(packet).toContain('命令输出 stdout（尾部）');
+        expect(packet).toContain('FAIL: audit-log-worker: merge conflict');
+        expect(packet).toContain('FAIL: rev1');
+        // data JSON 仍在（argv/skip 结构化信息）
+        expect(packet).toContain('"skip"');
+    });
+
+    it('detectAgentCmd: 显式配置 > 已知 CLI 探测 > null', () => {
+        const known = detectAgentCmd(null, (c) => c === 'cursor-agent');
+        expect(known).toEqual({ template: "cursor-agent -p '{prompt}'", via: 'detected' });
+        // 探测按表序：opencode 在前
+        expect(detectAgentCmd(null, () => true)).toEqual({
+            template: "opencode run '{prompt}'",
+            via: 'detected',
+        });
+        expect(detectAgentCmd("my-agent '{prompt}'", () => false)).toEqual({
+            template: "my-agent '{prompt}'",
+            via: 'config',
+        });
+        expect(detectAgentCmd(null, () => false)).toBeNull();
+    });
+
     it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file}）', () => {
         const root = tmpRoot();
         const cmd = `cat '{prompt_file}' > ${join(root, 'got.txt')} && echo '{prompt}' >> ${join(root, 'got.txt')}`;
         const r = handoffPacket('PACKET-123', cmd, { stdout: { write: () => true } });
-        expect(r).toBe('agent');
+        expect(r).toEqual({ channel: 'agent', via: 'config' });
         const got = readFileSync(join(root, 'got.txt'), 'utf8');
         // {prompt} 已替换为完整包（出现两次：prompt_file 一次 + 模板 {prompt} 一次）
         expect(got.match(/PACKET-123/g)?.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('handoffPacket: 未配置 → 剪贴板或 stdout（环境分支），包不丢', () => {
+    it('handoffPacket: 无可拉起 agent（探测 stub 全否）→ 剪贴板或 stdout（环境分支），包不丢', () => {
         const chunks: string[] = [];
         const r = handoffPacket('PACKET-XYZ', null, {
             stdout: {
@@ -103,9 +139,10 @@ describe('agent-packet', () => {
                     return true;
                 },
             },
+            probe: () => false,
         });
-        expect(['clipboard', 'stdout']).toContain(r);
-        if (r === 'stdout') {
+        expect(['clipboard', 'stdout']).toContain(r.channel);
+        if (r.channel === 'stdout') {
             expect(chunks.join('')).toContain('PACKET-XYZ');
         } else {
             expect(chunks.join('')).toContain('剪贴板');

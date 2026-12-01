@@ -158,7 +158,7 @@ describe('ww wt workspace tools (WW-126)', () => {
         expect(result.meta.exit_code).toBe(EXIT.USAGE);
     });
 
-    it('run --json stdout is only envelope (no script lines)', async () => {
+    it('run --json stdout is single envelope line (script output folded into data.outputTail)', async () => {
         const stdout: string[] = [];
         await runPortal({
             argv: ['wt', 'run', 'pull', '--json'],
@@ -166,8 +166,14 @@ describe('ww wt workspace tools (WW-126)', () => {
             stdout: { write: (s: string) => stdout.push(s) } as NodeJS.WritableStream,
             stderr: nullIo(),
         });
+        // stdout 仍只有一行合法 JSON 信封；脚本输出不再是裸行，而是折叠进 data.outputTail
         expect(stdout).toHaveLength(1);
         expect(stdout[0]?.startsWith('{')).toBe(true);
-        expect(stdout[0]).not.toContain('OK pull');
+        const parsed = JSON.parse(stdout[0] ?? '{}') as {
+            data?: { outputTail?: string };
+        };
+        expect(parsed.data?.outputTail).toContain('OK pull');
+        // 裸行禁止：除信封行外 stdout 无其他输出
+        expect(stdout.some((l) => !l.startsWith('{') && l.trim() !== '')).toBe(false);
     });
 });

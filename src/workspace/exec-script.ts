@@ -12,6 +12,31 @@ export interface RunToolResult {
     scriptPath: string;
     signal?: string;
     spawnError?: string;
+    /** 脚本 stdout 尾部（passthrough 工具的有用输出在文本流里；供 agent 反馈包使用） */
+    outputTail?: string;
+    /** 脚本 stderr 尾部 */
+    errorTail?: string;
+}
+
+/** 输出尾部捕获上限（每路）；passthrough 脚本的关键输出走文本流，信封必须带上 */
+const OUTPUT_TAIL_LIMIT = 8 * 1024;
+
+function createTail(): {
+    push: (chunk: string) => void;
+    readonly value: string | undefined;
+} {
+    let buf = '';
+    return {
+        push(chunk: string) {
+            buf = `${buf}${chunk}`;
+            if (buf.length > OUTPUT_TAIL_LIMIT) {
+                buf = buf.slice(buf.length - OUTPUT_TAIL_LIMIT);
+            }
+        },
+        get value(): string | undefined {
+            return buf.length > 0 ? buf : undefined;
+        },
+    };
 }
 
 function createLineWriter(
@@ -128,6 +153,8 @@ export async function runWorkspaceTool(
     return new Promise((resolve) => {
         const outWriter = createLineWriter(scriptOutStream, colorOut, flushPartials);
         const errWriter = createLineWriter(scriptErrStream, colorErr, flushPartials);
+        const outTail = createTail();
+        const errTail = createTail();
         const child = spawn(cmd, cmdArgs, {
             cwd: workspaceRoot,
             env,
@@ -137,8 +164,14 @@ export async function runWorkspaceTool(
         // 用 utf8 解码整个流：按 chunk toString('utf8') 会在 chunk 边界截断多字节字符（如中文）
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (c: string) => outWriter.write(c));
-        child.stderr.on('data', (c: string) => errWriter.write(c));
+        child.stdout.on('data', (c: string) => {
+            outTail.push(c);
+            outWriter.write(c);
+        });
+        child.stderr.on('data', (c: string) => {
+            errTail.push(c);
+            errWriter.write(c);
+        });
         child.on('error', (spawnErr) => {
             resolve({
                 exitCode: 127,
@@ -156,6 +189,8 @@ export async function runWorkspaceTool(
                 argv: runArgs,
                 skip: applied.skip,
                 scriptPath,
+                ...(outTail.value ? { outputTail: outTail.value } : {}),
+                ...(errTail.value ? { errorTail: errTail.value } : {}),
                 ...(signal ? { signal } : {}),
             });
         });

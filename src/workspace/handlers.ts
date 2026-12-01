@@ -221,6 +221,8 @@ async function executeTool(
     }
 
     const data = runJsonData(tool.id, result.exitCode, result.argv, result.skip, {
+        ...(result.outputTail ? { outputTail: result.outputTail } : {}),
+        ...(result.errorTail ? { errorTail: result.errorTail } : {}),
         ...(result.signal ? { signal: result.signal } : {}),
     });
     if (result.exitCode === 0) {
