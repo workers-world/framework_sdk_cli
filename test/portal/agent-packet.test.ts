@@ -1,12 +1,14 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT, errorEnvelope, okEnvelope } from '../../src/envelope/index.js';
 import {
     AGENT_CONFIG_FILENAME,
-    detectAgentCmd,
+    detectAgentOptions,
     handoffPacket,
+    promptAndHandoff,
     readAgentCmd,
     renderAgentPacket,
     shouldPromptAgent,
@@ -105,32 +107,32 @@ describe('agent-packet', () => {
         expect(packet).toContain('"skip"');
     });
 
-    it('detectAgentCmd: 显式配置 > 已知 CLI 探测 > null', () => {
-        const known = detectAgentCmd(null, (c) => c === 'cursor-agent');
-        expect(known).toEqual({ template: "cursor-agent -p '{prompt}'", via: 'detected' });
-        // 探测按表序：opencode 在前
-        expect(detectAgentCmd(null, () => true)).toEqual({
-            template: "opencode run '{prompt}'",
-            via: 'detected',
-        });
-        expect(detectAgentCmd("my-agent '{prompt}'", () => false)).toEqual({
-            template: "my-agent '{prompt}'",
-            via: 'config',
-        });
-        expect(detectAgentCmd(null, () => false)).toBeNull();
+    it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 CLI（保持表序，不自动取首个）', () => {
+        const opts = detectAgentOptions("my-agent '{prompt}'", (c) => c !== 'opencode');
+        expect(opts).toEqual([
+            { name: 'agent_cmd', template: "my-agent '{prompt}'", via: 'config' },
+            { name: 'cursor-agent', template: "cursor-agent -p '{prompt}'", via: 'detected' },
+            { name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
+        ]);
+        expect(detectAgentOptions(null, () => true).map((o) => o.name)).toEqual([
+            'opencode',
+            'cursor-agent',
+            'claude',
+        ]);
+        expect(detectAgentOptions(null, () => false)).toEqual([]);
     });
 
     it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file}）', () => {
         const root = tmpRoot();
         const cmd = `cat '{prompt_file}' > ${join(root, 'got.txt')} && echo '{prompt}' >> ${join(root, 'got.txt')}`;
         const r = handoffPacket('PACKET-123', cmd, { stdout: { write: () => true } });
-        expect(r).toEqual({ channel: 'agent', via: 'config' });
+        expect(r).toEqual({ channel: 'agent' });
         const got = readFileSync(join(root, 'got.txt'), 'utf8');
         // {prompt} 已替换为完整包（出现两次：prompt_file 一次 + 模板 {prompt} 一次）
         expect(got.match(/PACKET-123/g)?.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('handoffPacket: 无可拉起 agent（探测 stub 全否）→ 剪贴板或 stdout（环境分支），包不丢', () => {
+    it('handoffPacket: 无模板（用户未选/无可用）→ 剪贴板或 stdout（环境分支），包不丢', () => {
         const chunks: string[] = [];
         const r = handoffPacket('PACKET-XYZ', null, {
             stdout: {
@@ -139,7 +141,6 @@ describe('agent-packet', () => {
                     return true;
                 },
             },
-            probe: () => false,
         });
         expect(['clipboard', 'stdout']).toContain(r.channel);
         if (r.channel === 'stdout') {
@@ -148,4 +149,105 @@ describe('agent-packet', () => {
             expect(chunks.join('')).toContain('剪贴板');
         }
     });
+});
+
+function failedEnvelope() {
+    const e = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
+        code: 'SCRIPT_FAILED',
+        message: 'exit 1',
+    });
+    return e;
+}
+
+describe('promptAndHandoff（finish 钩子交互流）', () => {
+    const temps: string[] = [];
+    afterEach(() => {
+        while (temps.length > 0) {
+            const d = temps.pop();
+            if (d && existsSync(d)) {
+                rmSync(d, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('多个 agent 命中：列出选项让用户选，选定模板拉起', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            probe: (c) => c === 'opencode',
+        });
+        stdin.write('y\n1\n');
+        await p;
+        const out = chunks.join('');
+        expect(out).toContain('可用 agent');
+        expect(out).toContain('1. agent_cmd');
+        expect(out).toContain('2. opencode');
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+    }, 15_000);
+
+    it('仅一个 agent：不再问选择，直接拉起', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            probe: () => false,
+        });
+        stdin.write('y\n');
+        await p;
+        expect(chunks.join('')).not.toContain('可用 agent');
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+    }, 15_000);
+
+    it('回答 n：跳过移交，不产生任何写盘', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            probe: () => false,
+        });
+        stdin.write('n\n');
+        await p;
+        expect(chunks.join('')).toContain('跳过 agent 移交');
+        expect(existsSync(join(root, 'got.txt'))).toBe(false);
+    }, 15_000);
 });

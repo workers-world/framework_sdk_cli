@@ -94,61 +94,65 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 }
 
 /**
- * 已知本地 agent CLI 探测表（薄适配：显式 .ww-agent.json agent_cmd 覆盖；探测按 PATH 顺序取首个）。
+ * 已知本地 agent CLI 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测）。
  */
-const KNOWN_AGENTS: Array<{ cmd: string; template: string }> = [
-    { cmd: 'opencode', template: "opencode run '{prompt}'" },
-    { cmd: 'cursor-agent', template: "cursor-agent -p '{prompt}'" },
-    { cmd: 'claude', template: "claude -p '{prompt}'" },
+const KNOWN_AGENTS: Array<{ name: string; template: string }> = [
+    { name: 'opencode', template: "opencode run '{prompt}'" },
+    { name: 'cursor-agent', template: "cursor-agent -p '{prompt}'" },
+    { name: 'claude', template: "claude -p '{prompt}'" },
 ];
 
-/** 探测本机可用 agent：显式配置 > 已知 CLI > null（剪贴板 fallback） */
-export function detectAgentCmd(
-    explicit: string | null,
-    probe: (cmd: string) => boolean = (c) =>
-        spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).status === 0,
-): { template: string; via: 'config' | 'detected' } | null {
-    if (explicit) {
-        return { template: explicit, via: 'config' };
-    }
-    for (const a of KNOWN_AGENTS) {
-        if (probe(a.cmd)) {
-            return { template: a.template, via: 'detected' };
-        }
-    }
-    return null;
+export interface AgentOption {
+    name: string;
+    template: string;
+    via: 'config' | 'detected';
 }
 
 /**
- * 移交：agent_cmd（显式配置 > 本机探测）→ 模板拉起（{prompt} 替换为包；stdio inherit 交互接管）；
- * 无可拉起的 agent → 剪贴板 + stdout 打印（fallback）。
+ * 列出全部可用 agent（显式 agent_cmd 置顶 + 探测命中的已知 CLI，保持表序）；
+ * 多个命中时由用户选择，不自动取首个。
+ */
+export function detectAgentOptions(
+    explicit: string | null,
+    probe: (cmd: string) => boolean = (c) =>
+        spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).status === 0,
+): AgentOption[] {
+    const out: AgentOption[] = [];
+    if (explicit) {
+        out.push({ name: 'agent_cmd', template: explicit, via: 'config' });
+    }
+    for (const a of KNOWN_AGENTS) {
+        if (probe(a.name)) {
+            out.push({ name: a.name, template: a.template, via: 'detected' });
+        }
+    }
+    return out;
+}
+
+/**
+ * 移交：用选定的 agent 模板拉起（{prompt} 替换为包；stdio inherit 交互接管）；
+ * 模板为 null（无可用 agent）→ 剪贴板 + stdout 打印（fallback）。
  * @param {string} packet
- * @param {string | null} explicitAgentCmd
- * @param {{ stdout?: { write(s: string): boolean }; probe?: (cmd: string) => boolean }} [io]
+ * @param {string | null} agentTemplate
+ * @param {{ stdout?: { write(s: string): boolean } }} [io]
  */
 export function handoffPacket(
     packet: string,
-    explicitAgentCmd: string | null,
-    io: {
-        stdout?: { write(s: string): boolean };
-        probe?: (cmd: string) => boolean;
-    } = {},
-): { channel: 'agent'; via: 'config' | 'detected' } | { channel: 'clipboard' | 'stdout' } {
+    agentTemplate: string | null,
+    io: { stdout?: { write(s: string): boolean } } = {},
+): { channel: 'agent' } | { channel: 'clipboard' | 'stdout' } {
     const out = io.stdout ?? process.stdout;
-    const agent = detectAgentCmd(explicitAgentCmd, io.probe);
-    if (agent) {
+    if (agentTemplate) {
         const tmp = join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), 'packet.txt');
         writeFileSync(tmp, packet, 'utf8');
-        const cmd = agent.template.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
-        out.write(
-            `\n（${agent.via === 'config' ? 'agent_cmd 配置' : `探测到本地 ${cmd.split(' ')[0]}`}，拉起 agent 处理…）\n`,
-        );
+        const cmd = agentTemplate.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
+        out.write(`\n（拉起 ${cmd.split(' ')[0]} 处理…）\n`);
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
-        return { channel: 'agent', via: agent.via };
+        return { channel: 'agent' };
     }
     const copy = spawnSync('pbcopy', [], { input: packet });
     if (copy.status === 0) {
-        out.write('\n（未检测到本地 agent CLI；反馈包已复制到剪贴板，粘贴给你的 agent 即可）\n');
+        out.write('\n（未选定本地 agent；反馈包已复制到剪贴板，粘贴给你的 agent 即可）\n');
         return { channel: 'clipboard' };
     }
     out.write(`\n（剪贴板不可用；反馈包如下，手动复制）\n\n${packet}\n`);
@@ -166,6 +170,7 @@ export async function promptAndHandoff(
         workspaceRoot: string | null;
         stdout: { write(s: string): boolean };
         stdin?: NodeJS.ReadStream;
+        probe?: (cmd: string) => boolean;
     },
 ): Promise<void> {
     const warnings = envelope.warnings ?? [];
@@ -175,35 +180,64 @@ export async function promptAndHandoff(
             ? `退出码 ${envelope.meta.exit_code}${err?.code ? `（${err.code}）` : ''}`
             : `${warnings.length} 条 warnings`;
     io.stdout.write(`\n⚠ ${reason}——是否交给 agent 处理？[Y/n] `);
-    const answer = await readAnswer(io.stdin ?? process.stdin);
+    const readLine = createLineReader(io.stdin ?? process.stdin);
+    const answer = await readLine();
     if (answer && !/^(y|yes)?$/i.test(answer.trim())) {
         io.stdout.write('（跳过 agent 移交）\n');
         return;
     }
+    // agent 选择：多个可用（agent_cmd + 探测命中的 CLI）时列出让用户选；仅一个直接用
+    const options = detectAgentOptions(readAgentCmd(io.workspaceRoot ?? process.cwd()), io.probe);
+    let template: string | null = null;
+    if (options.length === 1) {
+        template = options[0].template;
+    } else if (options.length > 1) {
+        io.stdout.write('可用 agent：\n');
+        options.forEach((o, i) => {
+            io.stdout.write(`  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}\n`);
+        });
+        io.stdout.write('选择 [1]: ');
+        const sel = await readLine();
+        const idx = Number.parseInt(sel.trim(), 10);
+        const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
+        template = picked?.template ?? options[0]?.template ?? null;
+    }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
-    handoffPacket(packet, readAgentCmd(io.workspaceRoot ?? process.cwd()), { stdout: io.stdout });
+    handoffPacket(packet, template, { stdout: io.stdout });
 }
 
-/** @param {NodeJS.ReadStream} stdin */
-function readAnswer(stdin: NodeJS.ReadStream): Promise<string> {
-    return new Promise((resolve) => {
-        let buf = '';
-        const onData = (chunk: Buffer | string) => {
-            buf += String(chunk);
-            if (buf.includes('\n')) {
-                cleanup();
-                resolve(buf.trim());
+/** 按行排队读 stdin（一次 chunk 可能带多行答案，如 'y\n1\n'） */
+function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string> {
+    let buf = '';
+    const waiters: Array<{ resolve: (s: string) => void }> = [];
+    const pump = () => {
+        while (waiters.length > 0) {
+            const i = buf.indexOf('\n');
+            if (i < 0) {
+                return;
             }
-        };
-        const onEnd = () => {
-            cleanup();
-            resolve('');
-        };
-        const cleanup = () => {
-            stdin.removeListener('data', onData);
-            stdin.removeListener('end', onEnd);
-        };
-        stdin.on('data', onData);
-        stdin.once('end', onEnd);
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            waiters.shift()?.resolve(line);
+        }
+    };
+    stdin.on('data', (c: Buffer | string) => {
+        buf += String(c);
+        pump();
     });
+    stdin.once('end', () => {
+        if (buf.length > 0) {
+            buf = `${buf}\n`;
+        }
+        pump();
+        const w = waiters.shift();
+        if (w) {
+            w.resolve('');
+        }
+    });
+    return () =>
+        new Promise<string>((resolve) => {
+            waiters.push({ resolve });
+            pump();
+        });
 }
