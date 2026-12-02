@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -9,11 +17,11 @@ import {
     buildCursorDeeplink,
     detectAgentOptions,
     handoffPacket,
-    PACKET_FILENAME,
     promptAndHandoff,
     readAgentCmd,
     renderAgentPacket,
     shouldPromptAgent,
+    writePacketFile,
 } from '../../src/portal/agent-packet.js';
 
 const temps: string[] = [];
@@ -47,6 +55,36 @@ describe('agent-packet', () => {
         warned.warnings = ['有一个坑'];
         expect(shouldPromptAgent(warned)).toBe(true);
     });
+
+    it('writePacketFile: 唯一命名（时间戳+命令 slug+序号）保留历史；旧包按保留策略清理', () => {
+        const root = tmpRoot();
+        const p1 = writePacketFile(root, 'PACKET-ONE', 'ww wt pull');
+        const p2 = writePacketFile(root, 'PACKET-TWO', 'ww wt pull');
+        expect(p1).not.toBe(p2);
+        expect(p1).toContain('.ww-agent-packets/');
+        expect(p1).toContain('-wt-pull.md');
+        expect(p2).toContain('-1-wt-pull.md');
+        expect(readFileSync(p1, 'utf8')).toBe('PACKET-ONE');
+        expect(readFileSync(p2, 'utf8')).toBe('PACKET-TWO');
+
+        // 超过 200 个 → 最旧的被清理（保留策略）
+        for (let i = 0; i < 210; i++) {
+            writeFileSync(
+                join(root, '.ww-agent-packets', `ww-old-${String(i).padStart(4, '0')}.md`),
+                'old',
+            );
+        }
+        writePacketFile(root, 'PACKET-NEW', 'ww wt deps');
+        const dir = join(root, '.ww-agent-packets');
+        const left = readdirSync(dir).filter((f) => f.endsWith('.md'));
+        expect(left.length).toBeLessThanOrEqual(200);
+        expect(
+            left.some(
+                (f) =>
+                    f.includes('PACKET-NEW') || readFileSync(join(dir, f), 'utf8') === 'PACKET-NEW',
+            ),
+        ).toBe(true);
+    }, 15_000);
 
     it('renderAgentPacket: 含命令/退码/错误/warnings/data/工作区/约束行；无 secret', () => {
         const failed = errorEnvelope('ww wt bump-sdk', EXIT.UNKNOWN, {
@@ -135,15 +173,18 @@ describe('agent-packet', () => {
     });
 
     it('buildCursorDeeplink: 短提示词直编（无截断逻辑——长度问题由落盘文件解决）', () => {
-        const short = buildCursorDeeplink('请处理 ww 反馈包：/tmp/.ww-agent-packet.md');
+        const short = buildCursorDeeplink(
+            '请处理 ww 反馈包：/tmp/.ww-agent-packets/ww-20261202-120000-wt-pull.md',
+        );
         expect(short).toContain('cursor://anysphere.cursor-deeplink/prompt?text=');
-        expect(decodeURIComponent(short.replace(/.*\?text=/, ''))).toContain('.ww-agent-packet.md');
+        expect(decodeURIComponent(short.replace(/.*\?text=/, ''))).toContain('.ww-agent-packets');
         expect(short.length).toBeLessThan(500);
     });
     it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file} / {cursor_deeplink}）', () => {
         const root = tmpRoot();
         const cmd = `cat '{prompt_file}' > ${join(root, 'got.txt')} && echo '{prompt}' >> ${join(root, 'got.txt')}`;
-        const packetPath = join(root, PACKET_FILENAME);
+        mkdirSync(join(root, '.ww-agent-packets'), { recursive: true });
+        const packetPath = join(root, '.ww-agent-packets', 'ww-20261202-120000-wt-pull.md');
         writeFileSync(packetPath, 'PACKET-123\n- exit_code: 1\n');
         const r = handoffPacket('PACKET-123', cmd, {
             stdout: { write: () => true },
@@ -168,7 +209,7 @@ describe('agent-packet', () => {
         expect(r2).toEqual({ channel: 'agent' });
         const dl = readFileSync(join(root, 'dl.txt'), 'utf8');
         expect(dl).toContain('cursor://anysphere.cursor-deeplink/prompt?text=');
-        expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).toContain('.ww-agent-packet.md');
+        expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).toContain('.ww-agent-packets');
         expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).not.toContain('PACKET-123');
     });
 

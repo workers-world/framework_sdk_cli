@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProcessEnvelope } from '../envelope/index.js';
@@ -9,8 +18,6 @@ const PACKET_MAX_BYTES = 24 * 1024;
 
 /** 本地 agent 配置（工作区根；不提交） */
 export const AGENT_CONFIG_FILENAME = '.ww-agent.json';
-/** 反馈包落盘文件名（工作区根；本地文件，不提交） */
-export const PACKET_FILENAME = '.ww-agent-packet.md';
 
 /** @param {ProcessEnvelope} envelope */
 export function shouldPromptAgent(envelope: ProcessEnvelope): boolean {
@@ -117,19 +124,78 @@ const KNOWN_AGENTS: Array<{ name: string; probeCmd: string; template: string }> 
     { name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
 
+/** 反馈包落盘目录名（工作区根下；本地文件，meta 仓忽略规则天然不提交） */
+export const PACKET_DIRNAME = '.ww-agent-packets';
+
 /**
- * 反馈包落盘：工作区根 `.ww-agent-packet.md`（本地文件，meta 仓忽略规则天然不提交）；
- * 工作区根不可用（fixture/null）时退回临时目录。稳定路径让提示词只需贴文件路径，
- * 彻底摆脱 deeplink/argv 的长度限制。
+ * 反馈包落盘：`<工作区根>/.ww-agent-packets/ww-<时间戳>-<命令slug>.md`。
+ * 每次唯一（保留历史，agent 可对照前后轮包）；工作区根不可用（fixture/null）时退回临时目录。
+ * 写入后轻量保留策略：超过 200 个或 30 天前的旧包清理。
  * @param {string | null} workspaceRoot
  * @param {string} packet
+ * @param {string} [cmdHint] 命令标识（如 ww wt pull → wt-pull），进文件名便于人眼检索
  * @returns {string} 包文件绝对路径
  */
-export function writePacketFile(workspaceRoot: string | null, packet: string): string {
-    const base = workspaceRoot ?? mkdtempSync(join(tmpdir(), 'ww-agent-packet-'));
-    const p = join(base, PACKET_FILENAME);
+export function writePacketFile(
+    workspaceRoot: string | null,
+    packet: string,
+    cmdHint?: string,
+): string {
+    const base = workspaceRoot ?? mkdtempSync(join(tmpdir(), 'ww-agent-packets-'));
+    const dir = join(base, PACKET_DIRNAME);
+    mkdirSync(dir, { recursive: true });
+    const now = new Date();
+    const ts = `${String(now.getFullYear()).padStart(4, '0')}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    const slug =
+        (cmdHint ?? 'cmd')
+            .toLowerCase()
+            .split(/\s+/)
+            .filter((s) => s !== 'ww' && s !== '')
+            .join('-')
+            .replace(/[^a-z0-9-]/g, '') || 'cmd';
+    let name = `ww-${ts}-${slug}.md`;
+    let n = 0;
+    while (existsSync(join(dir, name))) {
+        n += 1;
+        name = `ww-${ts}-${n}-${slug}.md`;
+    }
+    const p = join(dir, name);
     writeFileSync(p, packet, 'utf8');
+    prunePacketFiles(dir);
     return p;
+}
+
+/** 保留策略：>30 天的删除；仍超 200 个按 mtime 删最旧的（勿按文件名排序——时间戳字典序会误删新包） */
+function prunePacketFiles(dir: string): void {
+    const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+    const files = readdirSync(dir)
+        .filter((f) => f.endsWith('.md'))
+        .map((f) => {
+            const p = join(dir, f);
+            try {
+                return { p, mtimeMs: statSync(p).mtimeMs };
+            } catch {
+                return null;
+            }
+        })
+        .filter((x): x is { p: string; mtimeMs: number } => x !== null);
+    for (const { p, mtimeMs } of files) {
+        if (mtimeMs < cutoff) {
+            try {
+                rmSync(p);
+            } catch {
+                /* 竞态：已被并发清理则忽略 */
+            }
+        }
+    }
+    const left = files.filter((x) => existsSync(x.p)).sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const { p } of left.slice(0, Math.max(0, left.length - 200))) {
+        try {
+            rmSync(p);
+        } catch {
+            /* ignore */
+        }
+    }
 }
 
 /**
@@ -198,7 +264,8 @@ export function handoffPacket(
     const out = io.stdout ?? process.stdout;
     if (agentTemplate) {
         const packetPath =
-            io.packetPath ?? join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), PACKET_FILENAME);
+            io.packetPath ??
+            join(mkdtempSync(join(tmpdir(), 'ww-agent-packets-')), `ww-${Date.now()}-packet.md`);
         const cmd = agentTemplate
             .replace(/\{prompt_file\}/g, packetPath)
             .replace(
@@ -263,7 +330,7 @@ export async function promptAndHandoff(
         template = picked?.template ?? options[0]?.template ?? null;
     }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
-    const packetPath = writePacketFile(io.workspaceRoot, packet);
+    const packetPath = writePacketFile(io.workspaceRoot, packet, envelope.meta.command);
     handoffPacket(packet, template, {
         stdout: io.stdout,
         packetPath,
@@ -306,3 +373,4 @@ function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string> {
             pump();
         });
 }
+// probe
