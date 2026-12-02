@@ -9,6 +9,8 @@ const PACKET_MAX_BYTES = 24 * 1024;
 
 /** 本地 agent 配置（工作区根；不提交） */
 export const AGENT_CONFIG_FILENAME = '.ww-agent.json';
+/** 反馈包落盘文件名（工作区根；本地文件，不提交） */
+export const PACKET_FILENAME = '.ww-agent-packet.md';
 
 /** @param {ProcessEnvelope} envelope */
 export function shouldPromptAgent(envelope: ProcessEnvelope): boolean {
@@ -110,53 +112,43 @@ const KNOWN_AGENTS: Array<{ name: string; probeCmd: string; template: string }> 
     {
         name: 'cursor（客户端，确认后发送）',
         probeCmd: 'cursor',
-        template: "open 'cursor://anysphere.cursor-deeplink/prompt?text={prompt_url}'",
+        template: "open '{cursor_deeplink}'",
     },
     { name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
 
 /**
- * Cursor 客户端 deeplink：URL 编码后的整链 ≤9500 字符（官方上限 10000，留余量）；
- * 超限按行截断（超长单行按字符二分裁剪）+ 完整反馈包进剪贴板兜底。
+ * 反馈包落盘：工作区根 `.ww-agent-packet.md`（本地文件，meta 仓忽略规则天然不提交）；
+ * 工作区根不可用（fixture/null）时退回临时目录。稳定路径让提示词只需贴文件路径，
+ * 彻底摆脱 deeplink/argv 的长度限制。
+ * @param {string | null} workspaceRoot
  * @param {string} packet
+ * @returns {string} 包文件绝对路径
  */
-export function buildCursorDeeplink(packet: string): string {
-    const NOTE = '\n…（反馈包超 deeplink 长度上限已截断；完整包已复制到剪贴板）';
-    const URL_PREFIX = 'cursor://anysphere.cursor-deeplink/prompt?text=';
-    const LIMIT = 9500;
-    const noteLen = encodeURIComponent(NOTE).length;
-    const budget = LIMIT - URL_PREFIX.length - noteLen;
-    let text = packet;
-    if (encodeURIComponent(packet).length > LIMIT) {
-        let acc = '';
-        for (const l of packet.split('\n')) {
-            const cand = acc === '' ? l : `${acc}\n${l}`;
-            if (encodeURIComponent(cand).length <= budget) {
-                acc = cand;
-                continue;
-            }
-            // 该行放不下：若前面已有内容则丢弃本行并终止；否则按字符二分裁剪本行填满预算
-            if (acc === '') {
-                let lo = 0;
-                let hi = l.length;
-                let fit = 0;
-                while (lo <= hi) {
-                    const mid = Math.floor((lo + hi) / 2);
-                    if (encodeURIComponent(l.slice(0, mid)).length <= budget) {
-                        fit = mid;
-                        lo = mid + 1;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                acc = l.slice(0, fit);
-            }
-            break;
-        }
-        spawnSync('pbcopy', [], { input: packet });
-        text = `${acc}${NOTE}`;
-    }
-    return `cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(text)}`;
+export function writePacketFile(workspaceRoot: string | null, packet: string): string {
+    const base = workspaceRoot ?? mkdtempSync(join(tmpdir(), 'ww-agent-packet-'));
+    const p = join(base, PACKET_FILENAME);
+    writeFileSync(p, packet, 'utf8');
+    return p;
+}
+
+/**
+ * 短提示词：只贴包文件路径（agent 自己读文件），含工作区定位与最小框架约束。
+ * @param {string} packetPath
+ * @param {string | null} workspaceRoot
+ */
+export function buildShortPrompt(packetPath: string, workspaceRoot: string | null): string {
+    const root = workspaceRoot ?? process.cwd();
+    return `请处理 ww 反馈包：${packetPath}（工作区 ${root}）。先读取该文件——内含命令/退出码/错误/warnings/命令输出尾部/受影响仓清单/处理要求，再按其要求执行；不要 push，不要动未跟踪的本地文件。`;
+}
+
+/**
+ * Cursor 客户端 deeplink（短提示词版）：text 只装「请读文件」的短提示，
+ * 无长度问题（官方上限 10000 编码字符，短提示恒远小于）。
+ * @param {string} shortPrompt
+ */
+export function buildCursorDeeplink(shortPrompt: string): string {
+    return `cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(shortPrompt)}`;
 }
 
 export interface AgentOption {
@@ -196,15 +188,23 @@ export function detectAgentOptions(
 export function handoffPacket(
     packet: string,
     agentTemplate: string | null,
-    io: { stdout?: { write(s: string): boolean } } = {},
+    io: {
+        stdout?: { write(s: string): boolean };
+        /** 反馈包已落盘的稳定路径（promptAndHandoff 统一写入）；缺省退回临时文件 */
+        packetPath?: string;
+        workspaceRoot?: string | null;
+    } = {},
 ): { channel: 'agent' } | { channel: 'clipboard' | 'stdout' } {
     const out = io.stdout ?? process.stdout;
     if (agentTemplate) {
-        const tmp = join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), 'packet.txt');
-        writeFileSync(tmp, packet, 'utf8');
+        const packetPath =
+            io.packetPath ?? join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), PACKET_FILENAME);
         const cmd = agentTemplate
-            .replace(/\{prompt_file\}/g, tmp)
-            .replace(/\{prompt_url\}/g, buildCursorDeeplink(packet))
+            .replace(/\{prompt_file\}/g, packetPath)
+            .replace(
+                /\{cursor_deeplink\}/g,
+                buildCursorDeeplink(buildShortPrompt(packetPath, io.workspaceRoot ?? null)),
+            )
             .replace(/\{prompt\}/g, packet);
         out.write(`\n（拉起 ${cmd.split(' ')[0]} 处理…）\n`);
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
@@ -263,7 +263,12 @@ export async function promptAndHandoff(
         template = picked?.template ?? options[0]?.template ?? null;
     }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
-    handoffPacket(packet, template, { stdout: io.stdout });
+    const packetPath = writePacketFile(io.workspaceRoot, packet);
+    handoffPacket(packet, template, {
+        stdout: io.stdout,
+        packetPath,
+        workspaceRoot: io.workspaceRoot,
+    });
 }
 
 /** 按行排队读 stdin（一次 chunk 可能带多行答案，如 'y\n1\n'） */

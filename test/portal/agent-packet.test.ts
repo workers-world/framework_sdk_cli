@@ -9,6 +9,7 @@ import {
     buildCursorDeeplink,
     detectAgentOptions,
     handoffPacket,
+    PACKET_FILENAME,
     promptAndHandoff,
     readAgentCmd,
     renderAgentPacket,
@@ -119,7 +120,7 @@ describe('agent-packet', () => {
             },
             {
                 name: 'cursor（客户端，确认后发送）',
-                template: "open 'cursor://anysphere.cursor-deeplink/prompt?text={prompt_url}'",
+                template: "open '{cursor_deeplink}'",
                 via: 'detected',
             },
             { name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
@@ -133,27 +134,42 @@ describe('agent-packet', () => {
         expect(detectAgentOptions(null, () => false)).toEqual([]);
     });
 
-    it('buildCursorDeeplink: 短包直编；超长按行截断 + 完整包进剪贴板（≤官方 10000 上限）', () => {
-        const short = buildCursorDeeplink('PACKET-A');
-        expect(short).toContain('cursor://anysphere.cursor-deeplink/prompt?text=PACKET-A');
-
-        // 编码后必须 >9500 才触发截断（x 字符 1:1 编码，需 >9500 个）
-        const big = `${'x'.repeat(12000)}\n命令输出尾部…\n${'行\n'.repeat(50)}`;
-        const deep = buildCursorDeeplink(big);
-        expect(deep.length).toBeLessThanOrEqual(9500);
-        const textParam = decodeURIComponent(deep.replace(/.*\?text=/, ''));
-        expect(textParam).toContain('已截断');
-        expect(textParam).toContain('完整包已复制到剪贴板');
+    it('buildCursorDeeplink: 短提示词直编（无截断逻辑——长度问题由落盘文件解决）', () => {
+        const short = buildCursorDeeplink('请处理 ww 反馈包：/tmp/.ww-agent-packet.md');
+        expect(short).toContain('cursor://anysphere.cursor-deeplink/prompt?text=');
+        expect(decodeURIComponent(short.replace(/.*\?text=/, ''))).toContain('.ww-agent-packet.md');
+        expect(short.length).toBeLessThan(500);
     });
-
-    it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file}）', () => {
+    it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file} / {cursor_deeplink}）', () => {
         const root = tmpRoot();
         const cmd = `cat '{prompt_file}' > ${join(root, 'got.txt')} && echo '{prompt}' >> ${join(root, 'got.txt')}`;
-        const r = handoffPacket('PACKET-123', cmd, { stdout: { write: () => true } });
+        const packetPath = join(root, PACKET_FILENAME);
+        writeFileSync(packetPath, 'PACKET-123\n- exit_code: 1\n');
+        const r = handoffPacket('PACKET-123', cmd, {
+            stdout: { write: () => true },
+            packetPath,
+            workspaceRoot: root,
+        });
         expect(r).toEqual({ channel: 'agent' });
         const got = readFileSync(join(root, 'got.txt'), 'utf8');
         // {prompt} 已替换为完整包（出现两次：prompt_file 一次 + 模板 {prompt} 一次）
         expect(got.match(/PACKET-123/g)?.length).toBeGreaterThanOrEqual(2);
+
+        // {cursor_deeplink}：短提示词（贴包文件路径），不含完整包正文
+        const r2 = handoffPacket(
+            'PACKET-123',
+            `echo '{cursor_deeplink}' > ${join(root, 'dl.txt')}`,
+            {
+                stdout: { write: () => true },
+                packetPath,
+                workspaceRoot: root,
+            },
+        );
+        expect(r2).toEqual({ channel: 'agent' });
+        const dl = readFileSync(join(root, 'dl.txt'), 'utf8');
+        expect(dl).toContain('cursor://anysphere.cursor-deeplink/prompt?text=');
+        expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).toContain('.ww-agent-packet.md');
+        expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).not.toContain('PACKET-123');
     });
 
     it('handoffPacket: 无模板（用户未选/无可用）→ 剪贴板或 stdout（环境分支），包不丢', () => {
