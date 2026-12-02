@@ -89,7 +89,9 @@ export async function passiveNotify(options: {
         }
     }
 
-    const items = [...localItems, ...networkItems].filter((c) => c.status === 'fail');
+    const items = [...localItems, ...networkItems].filter(
+        (c) => c.status === 'fail' || (c.status === 'warn' && c.banner === true),
+    );
     if (items.length === 0) {
         return { ran: true };
     }

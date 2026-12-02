@@ -223,18 +223,18 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
         stderr: opts.stderr,
     };
 
+    // prerun（catalog 刷新等）与被动自检同跑：有 prerun 不再顶替 passiveNotify
     const prerun = getPortalHooks().prerun;
     if (prerun) {
         await prerun({ argv, portal });
-    } else {
-        await passiveNotify({
-            argv,
-            checks: allDoctorChecks(),
-            ctx: { env: process.env, json, portalRoot: undefined },
-            stdout: stdoutStream,
-            stderr: stderrStream,
-        });
     }
+    await passiveNotify({
+        argv,
+        checks: allDoctorChecks(),
+        ctx: { env: process.env, json, portalRoot: undefined },
+        stdout: stdoutStream,
+        stderr: stderrStream,
+    });
 
     const head = positional[0];
 
