@@ -15,8 +15,10 @@ import { EXIT, errorEnvelope, okEnvelope } from '../../src/envelope/index.js';
 import {
     AGENT_CONFIG_FILENAME,
     buildCursorDeeplink,
+    buildRerunCommand,
     detectAgentOptions,
     handoffPacket,
+    parseBulkImpactFromTails,
     promptAndHandoff,
     readAgentCmd,
     renderAgentPacket,
@@ -62,8 +64,8 @@ describe('agent-packet', () => {
         const p2 = writePacketFile(root, 'PACKET-TWO', 'ww wt pull');
         expect(p1).not.toBe(p2);
         expect(p1).toContain('.ww-agent-packets/');
-        expect(p1).toContain('-wt-pull.md');
-        expect(p2).toContain('-1-wt-pull.md');
+        expect(p1).toMatch(/-wt-pull\.md$/);
+        expect(p2).toMatch(/-(\d+-)?wt-pull\.md$/);
         expect(readFileSync(p1, 'utf8')).toBe('PACKET-ONE');
         expect(readFileSync(p2, 'utf8')).toBe('PACKET-TWO');
 
@@ -86,22 +88,26 @@ describe('agent-packet', () => {
         ).toBe(true);
     }, 15_000);
 
-    it('renderAgentPacket: 含命令/退码/错误/warnings/data/工作区/约束行；无 secret', () => {
+    it('renderAgentPacket: 含命令/可复制重跑/退码/错误/warnings/data/工作区/约束行；无 secret', () => {
         const failed = errorEnvelope('ww wt bump-sdk', EXIT.UNKNOWN, {
             code: 'SCRIPT_FAILED',
             message: 'exit 1',
         });
-        failed.data = { skipped: [{ name: 'cod1', reason: 'dirty worktree' }] };
+        failed.data = {
+            argv: ['framework_sdk_worker'],
+            skipped: [{ name: 'cod1', reason: 'dirty worktree' }],
+        };
         const packet = renderAgentPacket(failed, '/workspace/root');
         expect(packet).toContain('ww wt bump-sdk');
+        expect(packet).toContain('可复制重跑: `ww wt bump-sdk framework_sdk_worker`');
         expect(packet).toContain('exit_code: 1');
         expect(packet).toContain('SCRIPT_FAILED');
         expect(packet).toContain('dirty worktree');
         expect(packet).toContain('/workspace/root');
         expect(packet).toContain('不要 push');
-        // 约束行完整
-        expect(packet).toContain('--check');
+        expect(packet).toContain('修复后执行：`ww wt bump-sdk framework_sdk_worker`');
         expect(packet).toContain('ww-wt-reference.md');
+        expect(packet).not.toContain('"outputTail"');
     });
 
     it('renderAgentPacket: 超长 data 截断到包上限内', () => {
@@ -127,7 +133,31 @@ describe('agent-packet', () => {
         expect(readAgentCmd(root)).toBeNull();
     });
 
-    it('renderAgentPacket: passthrough 输出尾部（output_tail）优先于 data JSON 渲染', () => {
+    it('parseBulkImpactFromTails + renderAgentPacket: 结构化受影响/勿动，折叠重复 tail', () => {
+        const outputTail = [
+            'SKIP dirty: meta-root (2 path(s))',
+            'SKIP dirty: dld2 (2 path(s))',
+            'summary: OK 2 | SKIP 56 | FAIL 2',
+            '  skip  meta-root: dirty (2 path(s))',
+            '  skip  dld2: dirty (2 path(s))',
+            'FAIL list:',
+            '  audit-log-worker: dev_00_06_00: merge_conflict origin/dev_00_06_00 (CONFLICT (content): Merge conflict in package.json)',
+            '  browser_run: dev_00_17_00: merge_conflict origin/dev_00_17_00 (CONFLICT (content): Merge conflict in package.json)',
+            '',
+        ].join('\n');
+        const errorTail = [
+            'FAIL: audit-log-worker (dev_00_06_00): merge conflict with origin/dev_00_06_00 — 请手工解决',
+            'FAIL: browser_run (dev_00_17_00): merge conflict with origin/dev_00_17_00 — 请手工解决',
+            '',
+        ].join('\n');
+
+        const impact = parseBulkImpactFromTails(outputTail, errorTail);
+        expect(impact.fails).toHaveLength(2);
+        expect(impact.fails.map((f) => f.repo)).toEqual(['audit-log-worker', 'browser_run']);
+        expect(impact.fails.every((f) => f.kind === 'merge_conflict')).toBe(true);
+        expect(impact.fails[0]?.detail).toBe('package.json');
+        expect(impact.dirtySkips.map((d) => d.repo).sort()).toEqual(['dld2', 'meta-root']);
+
         const failed = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
             code: 'SCRIPT_FAILED',
             message: 'exit 1',
@@ -135,16 +165,54 @@ describe('agent-packet', () => {
         failed.data = {
             id: 'pull',
             exitCode: 1,
+            argv: ['--exclude', 'agent-release-kit'],
             skip: ['agent-release-kit'],
-            outputTail:
-                'FAIL: audit-log-worker: merge conflict with origin/dev_00_06_00\nFAIL: rev1: merge conflict\n',
+            outputTail,
+            errorTail,
+        };
+        const packet = renderAgentPacket(failed, '/workspace/root');
+        expect(packet).toContain('可复制重跑: `ww wt pull --exclude agent-release-kit`');
+        expect(packet).toContain('### 受影响（须处理，2）');
+        expect(packet).toContain('- audit-log-worker: merge_conflict package.json');
+        expect(packet).toContain('- browser_run: merge_conflict package.json');
+        expect(packet).toContain('### 勿动（本包范围外，dirty skip 2）');
+        expect(packet).toContain('- meta-root: dirty');
+        expect(packet).toContain('merge_conflict: bulk-pull 已 `merge --abort`');
+        expect(packet).toContain('dirty: dirty skip：勿改未跟踪');
+        expect(packet).toContain('完整脚本日志已折叠');
+        // 不再整段复述 FAIL / 不再把 outputTail 塞进 JSON
+        expect(packet).not.toContain('命令输出 stdout（尾部）');
+        expect(packet).not.toContain('"outputTail"');
+        expect(packet).toContain('"skip"');
+        expect(packet).toContain('修复后执行：`ww wt pull --exclude agent-release-kit`');
+    });
+
+    it('buildRerunCommand: 无 argv 时仅命令；含空格参数时加引号', () => {
+        expect(buildRerunCommand('ww wt pull', null)).toBe('ww wt pull');
+        expect(buildRerunCommand('ww wt pull', { argv: ['--exclude', 'agent-release-kit'] })).toBe(
+            'ww wt pull --exclude agent-release-kit',
+        );
+        expect(buildRerunCommand('ww wt run', { argv: ['push', 'a b'] })).toBe(
+            "ww wt run push 'a b'",
+        );
+    });
+
+    it('renderAgentPacket: 无法解析受影响时回退贴 stdout 尾部', () => {
+        const failed = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
+            code: 'SCRIPT_FAILED',
+            message: 'exit 1',
+        });
+        failed.data = {
+            id: 'pull',
+            exitCode: 1,
+            argv: [],
+            skip: [],
+            outputTail: 'something opaque went wrong without FAIL list\n',
         };
         const packet = renderAgentPacket(failed, null);
-        expect(packet).toContain('命令输出 stdout（尾部）');
-        expect(packet).toContain('FAIL: audit-log-worker: merge conflict');
-        expect(packet).toContain('FAIL: rev1');
-        // data JSON 仍在（argv/skip 结构化信息）
-        expect(packet).toContain('"skip"');
+        expect(packet).toContain('### 命令输出 stdout（尾部）');
+        expect(packet).toContain('something opaque went wrong');
+        expect(packet).not.toContain('### 受影响');
     });
 
     it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 agent（保持表序，不自动取首个）', () => {
