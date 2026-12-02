@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProcessEnvelope } from '../envelope/index.js';
@@ -94,13 +103,119 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 }
 
 /**
- * 已知本地 agent CLI 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测）。
+ * 已知本地 agent 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测 probeCmd）。
+ * - opencode / cursor-agent / claude：终端 agent CLI（stdio inherit 交互接管）
+ * - cursor 客户端：官方 deeplink `cursor://anysphere.cursor-deeplink/prompt?text=…`
+ *   （打开 IDE 客户端、反馈包预填 chat 框，等人确认发送——deeplink 从不自动执行）；
+ *   URL 总长上限 10,000 字符，超限截断 + 完整包进剪贴板。
  */
-const KNOWN_AGENTS: Array<{ name: string; template: string }> = [
-    { name: 'opencode', template: "opencode run '{prompt}'" },
-    { name: 'cursor-agent', template: "cursor-agent -p '{prompt}'" },
-    { name: 'claude', template: "claude -p '{prompt}'" },
+const KNOWN_AGENTS: Array<{ name: string; probeCmd: string; template: string }> = [
+    { name: 'opencode', probeCmd: 'opencode', template: "opencode run '{prompt}'" },
+    {
+        name: 'cursor-agent（终端）',
+        probeCmd: 'cursor-agent',
+        template: "cursor-agent -p '{prompt}'",
+    },
+    {
+        name: 'cursor（客户端，确认后发送）',
+        probeCmd: 'cursor',
+        template: "open '{cursor_deeplink}'",
+    },
+    { name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
+
+/** 反馈包落盘目录名（工作区根下；本地文件，meta 仓忽略规则天然不提交） */
+export const PACKET_DIRNAME = '.ww-agent-packets';
+
+/**
+ * 反馈包落盘：`<工作区根>/.ww-agent-packets/ww-<时间戳>-<命令slug>.md`。
+ * 每次唯一（保留历史，agent 可对照前后轮包）；工作区根不可用（fixture/null）时退回临时目录。
+ * 写入后轻量保留策略：超过 200 个或 30 天前的旧包清理。
+ * @param {string | null} workspaceRoot
+ * @param {string} packet
+ * @param {string} [cmdHint] 命令标识（如 ww wt pull → wt-pull），进文件名便于人眼检索
+ * @returns {string} 包文件绝对路径
+ */
+export function writePacketFile(
+    workspaceRoot: string | null,
+    packet: string,
+    cmdHint?: string,
+): string {
+    const base = workspaceRoot ?? mkdtempSync(join(tmpdir(), 'ww-agent-packets-'));
+    const dir = join(base, PACKET_DIRNAME);
+    mkdirSync(dir, { recursive: true });
+    const now = new Date();
+    const ts = `${String(now.getFullYear()).padStart(4, '0')}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    const slug =
+        (cmdHint ?? 'cmd')
+            .toLowerCase()
+            .split(/\s+/)
+            .filter((s) => s !== 'ww' && s !== '')
+            .join('-')
+            .replace(/[^a-z0-9-]/g, '') || 'cmd';
+    let name = `ww-${ts}-${slug}.md`;
+    let n = 0;
+    while (existsSync(join(dir, name))) {
+        n += 1;
+        name = `ww-${ts}-${n}-${slug}.md`;
+    }
+    const p = join(dir, name);
+    writeFileSync(p, packet, 'utf8');
+    prunePacketFiles(dir);
+    return p;
+}
+
+/** 保留策略：>30 天的删除；仍超 200 个按 mtime 删最旧的（勿按文件名排序——时间戳字典序会误删新包） */
+function prunePacketFiles(dir: string): void {
+    const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+    const files = readdirSync(dir)
+        .filter((f) => f.endsWith('.md'))
+        .map((f) => {
+            const p = join(dir, f);
+            try {
+                return { p, mtimeMs: statSync(p).mtimeMs };
+            } catch {
+                return null;
+            }
+        })
+        .filter((x): x is { p: string; mtimeMs: number } => x !== null);
+    for (const { p, mtimeMs } of files) {
+        if (mtimeMs < cutoff) {
+            try {
+                rmSync(p);
+            } catch {
+                /* 竞态：已被并发清理则忽略 */
+            }
+        }
+    }
+    const left = files.filter((x) => existsSync(x.p)).sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const { p } of left.slice(0, Math.max(0, left.length - 200))) {
+        try {
+            rmSync(p);
+        } catch {
+            /* ignore */
+        }
+    }
+}
+
+/**
+ * 短提示词：只贴包文件路径（agent 自己读文件），含工作区定位与最小框架约束。
+ * @param {string} packetPath
+ * @param {string | null} workspaceRoot
+ */
+export function buildShortPrompt(packetPath: string, workspaceRoot: string | null): string {
+    const root = workspaceRoot ?? process.cwd();
+    return `请处理 ww 反馈包：${packetPath}（工作区 ${root}）。先读取该文件——内含命令/退出码/错误/warnings/命令输出尾部/受影响仓清单/处理要求，再按其要求执行；不要 push，不要动未跟踪的本地文件。`;
+}
+
+/**
+ * Cursor 客户端 deeplink（短提示词版）：text 只装「请读文件」的短提示，
+ * 无长度问题（官方上限 10000 编码字符，短提示恒远小于）。
+ * @param {string} shortPrompt
+ */
+export function buildCursorDeeplink(shortPrompt: string): string {
+    return `cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(shortPrompt)}`;
+}
 
 export interface AgentOption {
     name: string;
@@ -122,7 +237,7 @@ export function detectAgentOptions(
         out.push({ name: 'agent_cmd', template: explicit, via: 'config' });
     }
     for (const a of KNOWN_AGENTS) {
-        if (probe(a.name)) {
+        if (probe(a.probeCmd)) {
             out.push({ name: a.name, template: a.template, via: 'detected' });
         }
     }
@@ -139,13 +254,25 @@ export function detectAgentOptions(
 export function handoffPacket(
     packet: string,
     agentTemplate: string | null,
-    io: { stdout?: { write(s: string): boolean } } = {},
+    io: {
+        stdout?: { write(s: string): boolean };
+        /** 反馈包已落盘的稳定路径（promptAndHandoff 统一写入）；缺省退回临时文件 */
+        packetPath?: string;
+        workspaceRoot?: string | null;
+    } = {},
 ): { channel: 'agent' } | { channel: 'clipboard' | 'stdout' } {
     const out = io.stdout ?? process.stdout;
     if (agentTemplate) {
-        const tmp = join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), 'packet.txt');
-        writeFileSync(tmp, packet, 'utf8');
-        const cmd = agentTemplate.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
+        const packetPath =
+            io.packetPath ??
+            join(mkdtempSync(join(tmpdir(), 'ww-agent-packets-')), `ww-${Date.now()}-packet.md`);
+        const cmd = agentTemplate
+            .replace(/\{prompt_file\}/g, packetPath)
+            .replace(
+                /\{cursor_deeplink\}/g,
+                buildCursorDeeplink(buildShortPrompt(packetPath, io.workspaceRoot ?? null)),
+            )
+            .replace(/\{prompt\}/g, packet);
         out.write(`\n（拉起 ${cmd.split(' ')[0]} 处理…）\n`);
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
         return { channel: 'agent' };
@@ -203,7 +330,12 @@ export async function promptAndHandoff(
         template = picked?.template ?? options[0]?.template ?? null;
     }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
-    handoffPacket(packet, template, { stdout: io.stdout });
+    const packetPath = writePacketFile(io.workspaceRoot, packet, envelope.meta.command);
+    handoffPacket(packet, template, {
+        stdout: io.stdout,
+        packetPath,
+        workspaceRoot: io.workspaceRoot,
+    });
 }
 
 /** 按行排队读 stdin（一次 chunk 可能带多行答案，如 'y\n1\n'） */
@@ -241,3 +373,4 @@ function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string> {
             pump();
         });
 }
+// probe
