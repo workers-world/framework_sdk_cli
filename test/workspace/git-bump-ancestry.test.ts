@@ -11,7 +11,15 @@ import {
 
 const dirs: string[] = [];
 
-/** 避免全局 commit.gpgsign / fsmonitor 在 CI 或开发机上拖慢甚至卡住 git 子进程 */
+/**
+ * 关闭全局 commit.gpgsign / fsmonitor / untrackedCache，避免 CI 或开发机拖慢甚至卡住 git 子进程。
+ *
+ * 为何同时保留 GIT_FAST_ENV 与 configureFastTestGit（勿「去重」删其一）：
+ * - GIT_FAST_ENV 只作用于本文件测试 helper 的 execFileSync（git() / commitFile / init / clone）。
+ * - 被测生产代码 src/workspace/git-bump.ts 的 git 子进程不传 env 覆盖，继承 ambient env，
+ *   因此吃不到 GIT_FAST_ENV；必须靠 configureFastTestGit 写入的仓内 local config。
+ * 两层写入同一组三个 key 是有意的分层，不是重复配置。
+ */
 const GIT_FAST_ENV: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_CONFIG_COUNT: '3',
@@ -29,6 +37,7 @@ function tmp(): string {
     return d;
 }
 
+/** 仓内 local config：覆盖 git-bump.ts 等未使用 GIT_FAST_ENV 的生产 git 子进程（见上方 GIT_FAST_ENV 注释）。 */
 function configureFastTestGit(cwd: string): void {
     git(cwd, 'config', 'commit.gpgsign', 'false');
     git(cwd, 'config', 'core.fsmonitor', 'false');
@@ -48,7 +57,10 @@ function commitFile(cwd: string, subject: string): string {
 
 function initRepoWithUpstream(): { work: string; origin: string } {
     const origin = tmp();
-    execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], { cwd: origin, env: GIT_FAST_ENV });
+    execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], {
+        cwd: origin,
+        env: GIT_FAST_ENV,
+    });
     const work = tmp();
     git(work, 'init', '-b', 'dev_00_01_00');
     git(work, 'config', 'user.email', 't@example.com');
