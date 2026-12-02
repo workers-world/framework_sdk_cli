@@ -57,7 +57,10 @@ function commitFile(cwd: string, subject: string): string {
 
 function initRepoWithUpstream(): { work: string; origin: string } {
     const origin = tmp();
-    execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], { cwd: origin, env: GIT_FAST_ENV });
+    execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], {
+        cwd: origin,
+        env: GIT_FAST_ENV,
+    });
     const work = tmp();
     git(work, 'init', '-b', 'dev_00_01_00');
     git(work, 'config', 'user.email', 't@example.com');
