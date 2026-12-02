@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { EXIT, errorEnvelope, okEnvelope } from '../../src/envelope/index.js';
 import {
     AGENT_CONFIG_FILENAME,
+    buildCursorDeeplink,
     detectAgentOptions,
     handoffPacket,
     promptAndHandoff,
@@ -107,19 +108,42 @@ describe('agent-packet', () => {
         expect(packet).toContain('"skip"');
     });
 
-    it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 CLI（保持表序，不自动取首个）', () => {
+    it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 agent（保持表序，不自动取首个）', () => {
         const opts = detectAgentOptions("my-agent '{prompt}'", (c) => c !== 'opencode');
         expect(opts).toEqual([
             { name: 'agent_cmd', template: "my-agent '{prompt}'", via: 'config' },
-            { name: 'cursor-agent', template: "cursor-agent -p '{prompt}'", via: 'detected' },
+            {
+                name: 'cursor-agent（终端）',
+                template: "cursor-agent -p '{prompt}'",
+                via: 'detected',
+            },
+            {
+                name: 'cursor（客户端，确认后发送）',
+                template: "open 'cursor://anysphere.cursor-deeplink/prompt?text={prompt_url}'",
+                via: 'detected',
+            },
             { name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
         ]);
         expect(detectAgentOptions(null, () => true).map((o) => o.name)).toEqual([
             'opencode',
-            'cursor-agent',
+            'cursor-agent（终端）',
+            'cursor（客户端，确认后发送）',
             'claude',
         ]);
         expect(detectAgentOptions(null, () => false)).toEqual([]);
+    });
+
+    it('buildCursorDeeplink: 短包直编；超长按行截断 + 完整包进剪贴板（≤官方 10000 上限）', () => {
+        const short = buildCursorDeeplink('PACKET-A');
+        expect(short).toContain('cursor://anysphere.cursor-deeplink/prompt?text=PACKET-A');
+
+        // 编码后必须 >9500 才触发截断（x 字符 1:1 编码，需 >9500 个）
+        const big = `${'x'.repeat(12000)}\n命令输出尾部…\n${'行\n'.repeat(50)}`;
+        const deep = buildCursorDeeplink(big);
+        expect(deep.length).toBeLessThanOrEqual(9500);
+        const textParam = decodeURIComponent(deep.replace(/.*\?text=/, ''));
+        expect(textParam).toContain('已截断');
+        expect(textParam).toContain('完整包已复制到剪贴板');
     });
 
     it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file}）', () => {

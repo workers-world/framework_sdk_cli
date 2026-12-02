@@ -94,13 +94,70 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 }
 
 /**
- * 已知本地 agent CLI 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测）。
+ * 已知本地 agent 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测 probeCmd）。
+ * - opencode / cursor-agent / claude：终端 agent CLI（stdio inherit 交互接管）
+ * - cursor 客户端：官方 deeplink `cursor://anysphere.cursor-deeplink/prompt?text=…`
+ *   （打开 IDE 客户端、反馈包预填 chat 框，等人确认发送——deeplink 从不自动执行）；
+ *   URL 总长上限 10,000 字符，超限截断 + 完整包进剪贴板。
  */
-const KNOWN_AGENTS: Array<{ name: string; template: string }> = [
-    { name: 'opencode', template: "opencode run '{prompt}'" },
-    { name: 'cursor-agent', template: "cursor-agent -p '{prompt}'" },
-    { name: 'claude', template: "claude -p '{prompt}'" },
+const KNOWN_AGENTS: Array<{ name: string; probeCmd: string; template: string }> = [
+    { name: 'opencode', probeCmd: 'opencode', template: "opencode run '{prompt}'" },
+    {
+        name: 'cursor-agent（终端）',
+        probeCmd: 'cursor-agent',
+        template: "cursor-agent -p '{prompt}'",
+    },
+    {
+        name: 'cursor（客户端，确认后发送）',
+        probeCmd: 'cursor',
+        template: "open 'cursor://anysphere.cursor-deeplink/prompt?text={prompt_url}'",
+    },
+    { name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
+
+/**
+ * Cursor 客户端 deeplink：URL 编码后的整链 ≤9500 字符（官方上限 10000，留余量）；
+ * 超限按行截断（超长单行按字符二分裁剪）+ 完整反馈包进剪贴板兜底。
+ * @param {string} packet
+ */
+export function buildCursorDeeplink(packet: string): string {
+    const NOTE = '\n…（反馈包超 deeplink 长度上限已截断；完整包已复制到剪贴板）';
+    const URL_PREFIX = 'cursor://anysphere.cursor-deeplink/prompt?text=';
+    const LIMIT = 9500;
+    const noteLen = encodeURIComponent(NOTE).length;
+    const budget = LIMIT - URL_PREFIX.length - noteLen;
+    let text = packet;
+    if (encodeURIComponent(packet).length > LIMIT) {
+        let acc = '';
+        for (const l of packet.split('\n')) {
+            const cand = acc === '' ? l : `${acc}\n${l}`;
+            if (encodeURIComponent(cand).length <= budget) {
+                acc = cand;
+                continue;
+            }
+            // 该行放不下：若前面已有内容则丢弃本行并终止；否则按字符二分裁剪本行填满预算
+            if (acc === '') {
+                let lo = 0;
+                let hi = l.length;
+                let fit = 0;
+                while (lo <= hi) {
+                    const mid = Math.floor((lo + hi) / 2);
+                    if (encodeURIComponent(l.slice(0, mid)).length <= budget) {
+                        fit = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                acc = l.slice(0, fit);
+            }
+            break;
+        }
+        spawnSync('pbcopy', [], { input: packet });
+        text = `${acc}${NOTE}`;
+    }
+    return `cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(text)}`;
+}
 
 export interface AgentOption {
     name: string;
@@ -122,7 +179,7 @@ export function detectAgentOptions(
         out.push({ name: 'agent_cmd', template: explicit, via: 'config' });
     }
     for (const a of KNOWN_AGENTS) {
-        if (probe(a.name)) {
+        if (probe(a.probeCmd)) {
             out.push({ name: a.name, template: a.template, via: 'detected' });
         }
     }
@@ -145,7 +202,10 @@ export function handoffPacket(
     if (agentTemplate) {
         const tmp = join(mkdtempSync(join(tmpdir(), 'ww-agent-packet-')), 'packet.txt');
         writeFileSync(tmp, packet, 'utf8');
-        const cmd = agentTemplate.replace(/\{prompt_file\}/g, tmp).replace(/\{prompt\}/g, packet);
+        const cmd = agentTemplate
+            .replace(/\{prompt_file\}/g, tmp)
+            .replace(/\{prompt_url\}/g, buildCursorDeeplink(packet))
+            .replace(/\{prompt\}/g, packet);
         out.write(`\n（拉起 ${cmd.split(' ')[0]} 处理…）\n`);
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
         return { channel: 'agent' };
