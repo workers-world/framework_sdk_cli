@@ -64,11 +64,13 @@ describe('runPortal prerun + passiveNotify', () => {
             },
         } as unknown as NodeJS.WritableStream;
 
+        // 显式 env:{}：隔离宿主 CI=true，测的是 TTY 非 JSON 路径仍出 banner
         await runPortal({
             argv: ['noop', 'ping'],
             noExit: true,
             stdout,
             stderr,
+            env: {},
         });
 
         expect(prerunRan).toBe(true);
@@ -101,9 +103,11 @@ describe('runPortal prerun + passiveNotify', () => {
             ],
         });
         const chunks: string[] = [];
+        // env:{} 排除宿主 CI 干扰，断言真正因 --json 跳过 banner
         await runPortal({
             argv: ['noop', 'ping', '--json'],
             noExit: true,
+            env: {},
             stdout: {
                 isTTY: true,
                 write() {
