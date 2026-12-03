@@ -1,0 +1,22 @@
+# src/workspace/sync-check.ts
+
+- rootOpts · function · L14-L16 — function rootOpts()
+- git · function · L18-L34 — function git(args: string[], cwd: string): { ok: boolean; stdout: string; stderr: string }
+- resolveRepoRoot · function · L36-L42 — function resolveRepoRoot(cwd: string): string | null
+- currentBranch · function · L44-L50 — function currentBranch(repoRoot: string): string | null
+- BranchSync · interface · L52-L62 — interface BranchSync
+- upstreamRef · function · L65-L78 — function upstreamRef(repoRoot: string, branch: string): { ref: string; pseudo: boolean } | null
+- inspectBranch · function · L80-L114 — function inspectBranch(repoRoot: string, branch: string): BranchSync
+- previousBranch · function · L117-L123 — function previousBranch(repoRoot: string): string | null
+- RepoSync · interface · L125-L135 — interface RepoSync
+- issueLabel · function · L147-L149 — function issueLabel(issue: string): string
+- issueLabelFor · function · L152-L160 — function issueLabelFor(issue: string, r: RepoSync): string
+- inspectRepo · function · L162-L216 — function inspectRepo(dir: string, label: string): RepoSync
+- fetchRepo · function · L218-L220 — function fetchRepo(dir: string): boolean
+- parseSyncArgv · function · L222-L254 — function parseSyncArgv(argv: string[]): { here: boolean; fetch: boolean; gate: boolean; verbose: boolean; exclude: string[]; help: boolean; }
+- helpText · function · L256-L278 — function helpText(): string
+- printBranchLine · function · L280-L309 — function printBranchLine( ctx: PortalContext, tag: string, name: string, b: BranchSync | null, ): void
+- printRepoLine · function · L311-L321 — function printRepoLine(ctx: PortalContext, r: RepoSync): void
+- compactRepoLine · function · L324-L329 — function compactRepoLine(ctx: PortalContext, r: RepoSync): void
+- printStaleBaseSection · function · L332-L366 — function printStaleBaseSection(ctx: PortalContext, stale: RepoSync[], fetched: boolean): void
+- handleWtSync · function · L368-L474 — handleWtSync: CommandHandler = async (argv, ctx)

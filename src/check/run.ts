@@ -22,6 +22,7 @@ export async function runChecks(
                     message: result.message,
                     fix: result.fix,
                     details: result.details,
+                    banner: result.banner,
                 } satisfies CheckRunItem;
             } catch (e) {
                 return {

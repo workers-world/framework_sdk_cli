@@ -12,7 +12,8 @@ Workers-World `ww` 门户与 `framework_sdk_cli` 的契约。验收以本文 MUS
 ## 2. 自检查
 
 - **MUST**：`SelfCheck` + `runChecks`；`ww doctor [--json] [--list-checks] [id…]`。
-- **MUST**：被动提示（prerun）仅 TTY、非 `--json`、非 CI、无 `WW_NO_UPDATE_CHECK`；最多一行。
+- **MUST**：被动提示（`passiveNotify`）仅 TTY、非 `--json`、非 CI、无 `WW_NO_UPDATE_CHECK`；最多一行。`registerPortalHooks({ prerun })` 与被动自检**同跑**（prerun 不顶替 notify）；多次 `registerPortalHooks` 按注册顺序叠加。
+- **MUST**：横幅收 `fail`，以及 `warn` 且 `banner: true`（如「有更新可用」）；`ww doctor` 仍只对 `fail` 非零。
 - **MUST**：检查只读；network 检查用缓存 + detached 后台刷新（默认 24h）。
 
 ## 3. 门户统一
