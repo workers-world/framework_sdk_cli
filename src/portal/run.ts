@@ -113,6 +113,8 @@ export interface RunPortalOptions {
     stderr?: NodeJS.WritableStream;
     /** 若 true，不 process.exit（测试用） */
     noExit?: boolean;
+    /** 覆盖 process.env（测试用；未传则沿用 process.env，生产 CI 跳过 banner 不变） */
+    env?: NodeJS.ProcessEnv;
 }
 
 async function finish(
@@ -224,6 +226,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
     };
 
     // prerun（catalog 刷新等）与被动自检同跑：有 prerun 不再顶替 passiveNotify
+    const env = opts.env ?? process.env;
     const prerun = getPortalHooks().prerun;
     if (prerun) {
         await prerun({ argv, portal });
@@ -231,9 +234,10 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
     await passiveNotify({
         argv,
         checks: allDoctorChecks(),
-        ctx: { env: process.env, json, portalRoot: undefined },
+        ctx: { env, json, portalRoot: undefined },
         stdout: stdoutStream,
         stderr: stderrStream,
+        env,
     });
 
     const head = positional[0];
