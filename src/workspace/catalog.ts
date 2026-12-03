@@ -16,7 +16,8 @@ export const WORKSPACE_CATALOG: WorkspaceTool[] = [
         id: 'pull',
         title: '批量拉取',
         script: 'bulk-pull-repos.sh',
-        summary: '并发 fetch/merge 各仓当前分支上游（无 upstream 时对齐 origin/<分支>）',
+        summary:
+            '并发 fetch/merge 各仓当前分支上游（无 upstream 时对齐 origin/<分支>）；成功后后台刷 bump-sdk 本机进度',
         examples: [
             'ww wt pull',
             'ww wt pull --dry-run',
@@ -46,10 +47,11 @@ export const WORKSPACE_CATALOG: WorkspaceTool[] = [
         title: '升 SDK 消费方',
         script: 'bump-sdk-consumers.sh',
         summary:
-            '按 .ww-repo.json kind 发现目标：sdk 升消费方 npm pin，action 升 workflow actions/v* pin；点名只扫点名仓；默认 dry-run，写入须 --apply 或 --confirm',
+            '按 .ww-repo.json kind 发现目标：sdk 升消费方 npm pin，action 升 workflow actions/v* pin；默认按本机进度跳过已对齐目标，--full/--check 全量；点名只扫点名仓；默认 dry-run，写入须 --apply 或 --confirm',
         examples: [
             'ww wt bump-sdk',
             'ww wt bump-sdk --apply',
+            'ww wt bump-sdk --full',
             'ww wt bump-sdk --check',
             'ww wt bump-sdk framework_sdk_ui worker-actions',
             'ww wt bump-sdk --kind action',
