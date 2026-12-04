@@ -21,7 +21,9 @@ import {
     parseBulkImpactFromTails,
     promptAndHandoff,
     readAgentCmd,
+    readAgentConfig,
     renderAgentPacket,
+    resolveDefaultAgentIndex,
     shouldPromptAgent,
     writePacketFile,
 } from '../../src/portal/agent-packet.js';
@@ -121,16 +123,25 @@ describe('agent-packet', () => {
         expect(packet).toContain('截断');
     });
 
-    it('readAgentCmd: 未配置 → null；配置了读 agent_cmd', () => {
+    it('readAgentCmd / readAgentConfig: 未配置 → null；可读 agent_cmd 与 default_agent', () => {
         const root = tmpRoot();
         expect(readAgentCmd(root)).toBeNull();
+        expect(readAgentConfig(root)).toEqual({ agent_cmd: null, default_agent: null });
         writeFileSync(
             join(root, AGENT_CONFIG_FILENAME),
-            JSON.stringify({ agent_cmd: "opencode run '{prompt}'" }),
+            JSON.stringify({
+                agent_cmd: "opencode run '{prompt}'",
+                default_agent: 'cursor',
+            }),
         );
         expect(readAgentCmd(root)).toBe("opencode run '{prompt}'");
+        expect(readAgentConfig(root)).toEqual({
+            agent_cmd: "opencode run '{prompt}'",
+            default_agent: 'cursor',
+        });
         writeFileSync(join(root, AGENT_CONFIG_FILENAME), '{oops');
         expect(readAgentCmd(root)).toBeNull();
+        expect(readAgentConfig(root)).toEqual({ agent_cmd: null, default_agent: null });
     });
 
     it('parseBulkImpactFromTails + renderAgentPacket: 结构化受影响/勿动，折叠重复 tail', () => {
@@ -218,18 +229,25 @@ describe('agent-packet', () => {
     it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 agent（保持表序，不自动取首个）', () => {
         const opts = detectAgentOptions("my-agent '{prompt}'", (c) => c !== 'opencode');
         expect(opts).toEqual([
-            { name: 'agent_cmd', template: "my-agent '{prompt}'", via: 'config' },
             {
+                id: 'agent_cmd',
+                name: 'agent_cmd',
+                template: "my-agent '{prompt}'",
+                via: 'config',
+            },
+            {
+                id: 'cursor-agent',
                 name: 'cursor-agent（终端）',
                 template: "cursor-agent -p '{prompt}'",
                 via: 'detected',
             },
             {
+                id: 'cursor',
                 name: 'cursor（客户端，确认后发送）',
                 template: "open '{cursor_deeplink}'",
                 via: 'detected',
             },
-            { name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
+            { id: 'claude', name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
         ]);
         expect(detectAgentOptions(null, () => true).map((o) => o.name)).toEqual([
             'opencode',
@@ -238,6 +256,19 @@ describe('agent-packet', () => {
             'claude',
         ]);
         expect(detectAgentOptions(null, () => false)).toEqual([]);
+    });
+
+    it('resolveDefaultAgentIndex: 按 id / 展示名子串匹配；未命中回退 0', () => {
+        const opts = detectAgentOptions(null, () => true);
+        expect(resolveDefaultAgentIndex(opts, 'cursor')).toBe(2);
+        expect(resolveDefaultAgentIndex(opts, 'cursor-agent')).toBe(1);
+        expect(resolveDefaultAgentIndex(opts, '客户端')).toBe(2);
+        expect(resolveDefaultAgentIndex(opts, 'claude')).toBe(3);
+        expect(resolveDefaultAgentIndex(opts, null)).toBe(0);
+        expect(resolveDefaultAgentIndex(opts, 'no-such-agent')).toBe(0);
+        const withCmd = detectAgentOptions("x '{prompt}'", () => true);
+        expect(resolveDefaultAgentIndex(withCmd, 'agent_cmd')).toBe(0);
+        expect(resolveDefaultAgentIndex(withCmd, 'cursor')).toBe(3);
     });
 
     it('buildCursorDeeplink: 短提示词直编（无截断逻辑——长度问题由落盘文件解决）', () => {
@@ -345,7 +376,70 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
         expect(out).toContain('可用 agent');
         expect(out).toContain('1. agent_cmd');
         expect(out).toContain('2. opencode');
+        expect(out).toContain('选择 [1]:');
         expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+    }, 15_000);
+
+    it('default_agent：提示默认序号与（默认）标记；回车取默认；可改选其它项', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({
+                default_agent: 'cursor',
+                agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}`,
+            }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            // agent_cmd + opencode + cursor → 默认 cursor = 第 3 项
+            probe: (c) => c === 'opencode' || c === 'cursor',
+        });
+        // 改选 1=agent_cmd（避免真跑 open deeplink）；仍校验默认提示为 [3]
+        stdin.write('y\n1\n');
+        await p;
+        const out = chunks.join('');
+        expect(out).toContain('3. cursor（客户端，确认后发送）（默认）');
+        expect(out).toContain('选择 [3]:');
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+
+        // 回车 → 默认项（此处用 agent_cmd 作默认，避免拉起外部 CLI）
+        const root2 = tmpRoot();
+        temps.push(root2);
+        writeFileSync(
+            join(root2, AGENT_CONFIG_FILENAME),
+            JSON.stringify({
+                default_agent: 'agent_cmd',
+                agent_cmd: `cat '{prompt_file}' > ${join(root2, 'got-enter.txt')}`,
+            }),
+        );
+        const stdin2 = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks2: string[] = [];
+        const p2 = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root2,
+            stdout: {
+                write: (s: string) => {
+                    chunks2.push(s);
+                    return true;
+                },
+            },
+            stdin: stdin2,
+            probe: (c) => c === 'opencode',
+        });
+        stdin2.write('y\n\n');
+        await p2;
+        expect(chunks2.join('')).toContain('1. agent_cmd（agent_cmd）（默认）');
+        expect(chunks2.join('')).toContain('选择 [1]:');
+        expect(readFileSync(join(root2, 'got-enter.txt'), 'utf8')).toContain('exit_code: 1');
     }, 15_000);
 
     it('仅一个 agent：不再问选择，直接拉起', async () => {
