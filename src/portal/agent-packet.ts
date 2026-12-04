@@ -19,25 +19,46 @@ const PACKET_MAX_BYTES = 24 * 1024;
 /** 本地 agent 配置（工作区根；不提交） */
 export const AGENT_CONFIG_FILENAME = '.ww-agent.json';
 
+/** `.ww-agent.json` 字段（工作区根；gitignore，不提交） */
+export interface AgentConfig {
+    /** 显式 agent 命令模板（置顶；占位 `{prompt}` / `{prompt_file}` / `{cursor_deeplink}`） */
+    agent_cmd: string | null;
+    /**
+     * 多候选时的默认项（稳定 id，勿用列表序号——序号随探测结果变）：
+     * `opencode` | `cursor-agent` | `cursor` | `claude` | `agent_cmd`；
+     * 也接受展示名子串（如 `客户端`）。
+     */
+    default_agent: string | null;
+}
+
 /** @param {ProcessEnvelope} envelope */
 export function shouldPromptAgent(envelope: ProcessEnvelope): boolean {
     const warnings = envelope.warnings ?? [];
     return envelope.meta.exit_code !== 0 || warnings.length > 0;
 }
 
-/** @param {string} workspaceRoot */
-export function readAgentCmd(workspaceRoot: string): string | null {
+/** 读工作区根 `.ww-agent.json`；缺文件/坏 JSON → 全 null */
+export function readAgentConfig(workspaceRoot: string): AgentConfig {
     const p = join(workspaceRoot, AGENT_CONFIG_FILENAME);
     if (!existsSync(p)) {
-        return null;
+        return { agent_cmd: null, default_agent: null };
     }
     try {
-        const cfg = JSON.parse(readFileSync(p, 'utf8'));
+        const cfg = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
         const cmd = cfg?.agent_cmd;
-        return typeof cmd === 'string' && cmd.trim() !== '' ? cmd.trim() : null;
+        const def = cfg?.default_agent;
+        return {
+            agent_cmd: typeof cmd === 'string' && cmd.trim() !== '' ? cmd.trim() : null,
+            default_agent: typeof def === 'string' && def.trim() !== '' ? def.trim() : null,
+        };
     } catch {
-        return null;
+        return { agent_cmd: null, default_agent: null };
     }
+}
+
+/** @param {string} workspaceRoot */
+export function readAgentCmd(workspaceRoot: string): string | null {
+    return readAgentConfig(workspaceRoot).agent_cmd;
 }
 
 /** bulk / wt 脚本常见失败类（从 FAIL list / stderr 解析） */
@@ -321,24 +342,27 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 
 /**
  * 已知本地 agent 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测 probeCmd）。
+ * - id = probeCmd，供 default_agent 稳定匹配（勿用展示序号）
  * - opencode / cursor-agent / claude：终端 agent CLI（stdio inherit 交互接管）
  * - cursor 客户端：官方 deeplink `cursor://anysphere.cursor-deeplink/prompt?text=…`
  *   （打开 IDE 客户端、反馈包预填 chat 框，等人确认发送——deeplink 从不自动执行）；
  *   URL 总长上限 10,000 字符，超限截断 + 完整包进剪贴板。
  */
-const KNOWN_AGENTS: Array<{ name: string; probeCmd: string; template: string }> = [
-    { name: 'opencode', probeCmd: 'opencode', template: "opencode run '{prompt}'" },
+const KNOWN_AGENTS: Array<{ id: string; name: string; probeCmd: string; template: string }> = [
+    { id: 'opencode', name: 'opencode', probeCmd: 'opencode', template: "opencode run '{prompt}'" },
     {
+        id: 'cursor-agent',
         name: 'cursor-agent（终端）',
         probeCmd: 'cursor-agent',
         template: "cursor-agent -p '{prompt}'",
     },
     {
+        id: 'cursor',
         name: 'cursor（客户端，确认后发送）',
         probeCmd: 'cursor',
         template: "open '{cursor_deeplink}'",
     },
-    { name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
+    { id: 'claude', name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
 
 /** 反馈包落盘目录名（工作区根下；本地文件，meta 仓忽略规则天然不提交） */
@@ -435,6 +459,8 @@ export function buildCursorDeeplink(shortPrompt: string): string {
 }
 
 export interface AgentOption {
+    /** 稳定 id：`agent_cmd` 或 probeCmd（`opencode` / `cursor-agent` / `cursor` / `claude`） */
+    id: string;
     name: string;
     template: string;
     via: 'config' | 'detected';
@@ -451,14 +477,39 @@ export function detectAgentOptions(
 ): AgentOption[] {
     const out: AgentOption[] = [];
     if (explicit) {
-        out.push({ name: 'agent_cmd', template: explicit, via: 'config' });
+        out.push({ id: 'agent_cmd', name: 'agent_cmd', template: explicit, via: 'config' });
     }
     for (const a of KNOWN_AGENTS) {
         if (probe(a.probeCmd)) {
-            out.push({ name: a.name, template: a.template, via: 'detected' });
+            out.push({ id: a.id, name: a.name, template: a.template, via: 'detected' });
         }
     }
     return out;
+}
+
+/**
+ * 按 default_agent 解析 0-based 下标（优先精确 id，再展示名子串）；未命中 → 0。
+ */
+export function resolveDefaultAgentIndex(
+    options: AgentOption[],
+    defaultAgent: string | null,
+): number {
+    if (!defaultAgent || options.length === 0) {
+        return 0;
+    }
+    const key = defaultAgent.trim().toLowerCase();
+    if (key === '') {
+        return 0;
+    }
+    const byId = options.findIndex((o) => o.id.toLowerCase() === key);
+    if (byId >= 0) {
+        return byId;
+    }
+    const byName = options.findIndex((o) => o.name.toLowerCase().includes(key));
+    if (byName >= 0) {
+        return byName;
+    }
+    return 0;
 }
 
 /**
@@ -531,20 +582,32 @@ export async function promptAndHandoff(
         return;
     }
     // agent 选择：多个可用（agent_cmd + 探测命中的 CLI）时列出让用户选；仅一个直接用
-    const options = detectAgentOptions(readAgentCmd(io.workspaceRoot ?? process.cwd()), io.probe);
+    // 默认项来自 .ww-agent.json default_agent（稳定 id）；回车取默认，勿记展示序号
+    const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
+    const options = detectAgentOptions(cfg.agent_cmd, io.probe);
     let template: string | null = null;
     if (options.length === 1) {
         template = options[0].template;
     } else if (options.length > 1) {
+        const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
         io.stdout.write('可用 agent：\n');
         options.forEach((o, i) => {
-            io.stdout.write(`  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}\n`);
+            const mark = i === defaultIdx && cfg.default_agent ? '（默认）' : '';
+            io.stdout.write(
+                `  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}${mark}\n`,
+            );
         });
-        io.stdout.write('选择 [1]: ');
+        io.stdout.write(`选择 [${defaultIdx + 1}]: `);
         const sel = await readLine();
-        const idx = Number.parseInt(sel.trim(), 10);
-        const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
-        template = picked?.template ?? options[0]?.template ?? null;
+        const trimmed = sel.trim();
+        if (trimmed === '') {
+            template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        } else {
+            const idx = Number.parseInt(trimmed, 10);
+            const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
+            template =
+                picked?.template ?? options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        }
     }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
     const packetPath = writePacketFile(io.workspaceRoot, packet, envelope.meta.command);
