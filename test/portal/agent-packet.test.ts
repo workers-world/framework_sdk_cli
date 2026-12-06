@@ -123,6 +123,32 @@ describe('agent-packet', () => {
         expect(packet).toContain('截断');
     });
 
+    it('renderAgentPacket: 耗时异常节含 duration/budget/命令族；无 secret', () => {
+        const slow = okEnvelope('ww wt pull', {
+            id: 'pull',
+            argv: ['--keep-remote'],
+            skip: ['mok1'],
+        });
+        slow.warnings = [
+            'SLOW_COMMAND: 耗时 130.0s 超过预算 120.0s（handler 129.0s / prerun 1.0s）',
+        ];
+        slow.meta.duration_ms = 130_000;
+        slow.meta.slow_warn_ms = 120_000;
+        slow.meta.prerun_ms = 1_000;
+        slow.meta.handler_ms = 129_000;
+        slow.meta.traceparent = '00-abc-def-01';
+        const packet = renderAgentPacket(slow, '/workspace/root');
+        expect(packet).toContain('### 耗时异常');
+        expect(packet).toContain('duration_ms: 130000');
+        expect(packet).toContain('budget_ms: 120000');
+        expect(packet).toContain('命令族: wt-script');
+        expect(packet).toContain('traceparent: 00-abc-def-01');
+        expect(packet).toContain('wt.id: pull');
+        expect(packet).toContain('把该命令压回预算内');
+        expect(packet).not.toContain('NODE_AUTH_TOKEN');
+        expect(packet).not.toContain('Bearer');
+    });
+
     it('readAgentCmd / readAgentConfig: 未配置 → null；可读 agent_cmd 与 default_agent', () => {
         const root = tmpRoot();
         expect(readAgentCmd(root)).toBeNull();

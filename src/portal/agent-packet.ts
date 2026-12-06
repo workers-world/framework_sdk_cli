@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProcessEnvelope } from '../envelope/index.js';
+import { classifyCommandFamily, hasSlowCommandWarning, SLOW_COMMAND_PREFIX } from './slow-warn.js';
 
 /** 反馈包硬上限（bytes；超出截断并指向重跑） */
 const PACKET_MAX_BYTES = 24 * 1024;
@@ -256,6 +257,42 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
         }
     }
 
+    const slow = hasSlowCommandWarning(envelope);
+    if (slow) {
+        const durationMs = typeof meta.duration_ms === 'number' ? meta.duration_ms : null;
+        const budgetMs = typeof meta.slow_warn_ms === 'number' ? meta.slow_warn_ms : null;
+        const prerunMs = typeof meta.prerun_ms === 'number' ? meta.prerun_ms : null;
+        const handlerMs = typeof meta.handler_ms === 'number' ? meta.handler_ms : null;
+        const over =
+            durationMs != null && budgetMs != null ? Math.max(0, durationMs - budgetMs) : null;
+        const family = classifyCommandFamily(String(meta.command ?? ''));
+        lines.push('');
+        lines.push('### 耗时异常');
+        lines.push(
+            `- duration_ms: ${durationMs ?? '?'}${budgetMs != null ? ` / budget_ms: ${budgetMs}` : ''}${over != null ? ` / over_ms: ${over}` : ''}`,
+        );
+        lines.push(
+            `- prerun_ms: ${prerunMs ?? '?'} / handler_ms: ${handlerMs ?? '?'}（prerun 慢查 doctor/update；handler 慢查命令本身）`,
+        );
+        lines.push(`- 命令族: ${family}`);
+        if (typeof meta.traceparent === 'string' && meta.traceparent) {
+            lines.push(`- traceparent: ${meta.traceparent}`);
+        }
+        if (typeof meta.worker_type === 'string' && meta.worker_type) {
+            lines.push(`- worker_type: ${meta.worker_type}`);
+        }
+        const dataRec = (rawData ?? {}) as Record<string, unknown>;
+        if (typeof dataRec.id === 'string') {
+            lines.push(`- wt.id: ${dataRec.id}`);
+        }
+        if (Array.isArray(dataRec.argv) && dataRec.argv.length > 0) {
+            lines.push(`- wt.argv: ${JSON.stringify(dataRec.argv)}`);
+        }
+        if (Array.isArray(dataRec.skip) && dataRec.skip.length > 0) {
+            lines.push(`- wt.skip: ${JSON.stringify(dataRec.skip)}`);
+        }
+    }
+
     if (impact.fails.length > 0) {
         lines.push('');
         lines.push(`### 受影响（须处理，${impact.fails.length}）`);
@@ -328,7 +365,14 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 
     lines.push('');
     lines.push('### 处理要求');
-    lines.push(`- 先复核再改；修复后执行：\`${rerun}\``);
+    if (slow) {
+        lines.push(
+            '- 目标：把该命令压回预算内（不要只让用户再等一次）；先按 prerun/handler 定位，再改并发/缓存/跳过 prerun/分页',
+        );
+        lines.push(`- 修好后执行：\`${rerun}\`，确认 duration_ms ≤ budget`);
+    } else {
+        lines.push(`- 先复核再改；修复后执行：\`${rerun}\``);
+    }
     lines.push('- 不要 push（commit 留本地）');
     lines.push('- 不要动「勿动」清单与未跟踪本地文件（如私钥/pem/测试草稿）');
     lines.push('- 工具语义参考 ww 仓 docs/ww-wt-reference.md');
@@ -570,11 +614,26 @@ export async function promptAndHandoff(
 ): Promise<void> {
     const warnings = envelope.warnings ?? [];
     const err = envelope.error;
-    const reason =
-        envelope.meta.exit_code !== 0
-            ? `退出码 ${envelope.meta.exit_code}${err?.code ? `（${err.code}）` : ''}`
-            : `${warnings.length} 条 warnings`;
-    io.stdout.write(`\n⚠ ${reason}——是否交给 agent 处理？[Y/n] `);
+    const slowOnly =
+        envelope.meta.exit_code === 0 &&
+        hasSlowCommandWarning(envelope) &&
+        warnings.every((w) => typeof w === 'string' && w.startsWith(SLOW_COMMAND_PREFIX));
+    let reason: string;
+    if (envelope.meta.exit_code !== 0) {
+        reason = `退出码 ${envelope.meta.exit_code}${err?.code ? `（${err.code}）` : ''}`;
+    } else if (slowOnly) {
+        const durationMs =
+            typeof envelope.meta.duration_ms === 'number' ? envelope.meta.duration_ms : null;
+        const budgetMs =
+            typeof envelope.meta.slow_warn_ms === 'number' ? envelope.meta.slow_warn_ms : null;
+        const d = durationMs != null ? `${(durationMs / 1000).toFixed(1)}s` : '?';
+        const b = budgetMs != null ? `${(budgetMs / 1000).toFixed(1)}s` : '?';
+        reason = `耗时 ${d} 超过预算 ${b}`;
+    } else {
+        reason = `${warnings.length} 条 warnings`;
+    }
+    const askVerb = slowOnly ? '优化' : '处理';
+    io.stdout.write(`\n⚠ ${reason}——是否交给 agent ${askVerb}？[Y/n] `);
     const readLine = createLineReader(io.stdin ?? process.stdin);
     const answer = await readLine();
     if (answer && !/^(y|yes)?$/i.test(answer.trim())) {

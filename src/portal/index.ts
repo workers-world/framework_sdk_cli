@@ -37,6 +37,17 @@ export {
     registerTool,
 } from './registry.js';
 export { type RunPortalOptions, runPortal } from './run.js';
+export {
+    applySlowWarn,
+    classifyCommandFamily,
+    DEFAULT_SLOW_WARN_MS,
+    hasSlowCommandWarning,
+    resolveSlowWarnMs,
+    SLOW_COMMAND_PREFIX,
+    SLOW_WARN_ENV,
+    type SlowWarnOptions,
+    type SlowWarnTiming,
+} from './slow-warn.js';
 export type {
     CommandHandler,
     PortalContext,
