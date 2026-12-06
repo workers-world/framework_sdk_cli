@@ -27,6 +27,7 @@ import {
     registerTool,
 } from './registry.js';
 import { reservedToolsForList } from './reserved-meta.js';
+import { applySlowWarn, type SlowWarnTiming } from './slow-warn.js';
 import type { PortalContext } from './types.js';
 import { isPortalVersionArgv, runPortalVersionCommand } from './version-info.js';
 
@@ -121,17 +122,22 @@ async function finish(
     result: ProcessEnvelope,
     opts: RunPortalOptions,
     json: boolean,
+    timing: SlowWarnTiming,
 ): Promise<ProcessEnvelope> {
+    const annotated = applySlowWarn(result, {
+        timing,
+        env: opts.env ?? process.env,
+    });
     // 等待写排空后再 exit：大信封经管道时同步 process.exit 可能截断尾部输出
-    await writeEnvelope(result, {
+    await writeEnvelope(annotated, {
         json,
         stdout: opts.stdout,
         stderr: opts.stderr,
     });
-    // agent 移交：交互 TTY + 非成功（exit != 0 或有 warnings）时问一次；--json/测试/非 TTY 静默
+    // agent 移交：交互 TTY + 非成功（exit != 0 或有 warnings，含耗时超预算）时问一次；--json/测试/非 TTY 静默
     const out = opts.stdout ?? process.stdout;
     const interactive = !json && (out as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
-    if (!opts.noExit && interactive && shouldPromptAgent(result)) {
+    if (!opts.noExit && interactive && shouldPromptAgent(annotated)) {
         let workspaceRoot: string | null = null;
         try {
             workspaceRoot =
@@ -139,12 +145,12 @@ async function finish(
         } catch {
             workspaceRoot = null;
         }
-        await promptAndHandoff(result, { workspaceRoot, stdout: out });
+        await promptAndHandoff(annotated, { workspaceRoot, stdout: out });
     }
     if (!opts.noExit) {
-        process.exit(result.meta.exit_code);
+        process.exit(annotated.meta.exit_code);
     }
-    return result;
+    return annotated;
 }
 
 /** handler 运行时兜底：任何抛错（含 SkipFileParseError 等未捕获路径）转 HANDLER_CRASH 信封，不裸崩。
@@ -225,6 +231,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
         stderr: opts.stderr,
     };
 
+    const t0 = Date.now();
     // prerun（catalog 刷新等）与被动自检同跑：有 prerun 不再顶替 passiveNotify
     const env = opts.env ?? process.env;
     const prerun = getPortalHooks().prerun;
@@ -239,12 +246,21 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
         stderr: stderrStream,
         env,
     });
+    const t1 = Date.now();
+    const timedFinish = (result: ProcessEnvelope): Promise<ProcessEnvelope> => {
+        const now = Date.now();
+        return finish(result, opts, json, {
+            durationMs: now - t0,
+            prerunMs: t1 - t0,
+            handlerMs: now - t1,
+        });
+    };
 
     const head = positional[0];
 
     if (isPortalVersionArgv(argv) || isPortalVersionArgv(positional)) {
         const result = await runPortalVersionCommand(portal, ctx);
-        return finish(result, opts, json);
+        return timedFinish(result);
     }
 
     if (!head || head === 'help' || head === '--help' || head === '-h') {
@@ -258,7 +274,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             }
             return result;
         }
-        return finish(okEnvelope(`${portal} help`, { help: text }), opts, json);
+        return timedFinish(okEnvelope(`${portal} help`, { help: text }));
     }
 
     if (head === 'list') {
@@ -282,13 +298,11 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
                 };
             }),
         }));
-        return finish(
+        return timedFinish(
             okEnvelope(`${portal} list`, {
                 tools,
                 reserved: reservedToolsForList(),
             }),
-            opts,
-            json,
         );
     }
 
@@ -297,7 +311,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
         const tailParsed = parseNamedArgs(tail);
         if (tailParsed.flags.has('list-checks')) {
             const ids = allDoctorChecks().map((c) => c.id);
-            return finish(okEnvelope(`${portal} doctor`, { checks: ids }), opts, json);
+            return timedFinish(okEnvelope(`${portal} doctor`, { checks: ids }));
         }
         const filterIds = tailParsed.positional.length > 0 ? tailParsed.positional : undefined;
         const items = await runChecks(
@@ -321,69 +335,59 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
                   { data: { checks: items } },
               )
             : okEnvelope(`${portal} doctor`, { checks: items });
-        return finish(env, opts, json);
+        return timedFinish(env);
     }
 
     if (head === 'update') {
         const handler = getPortalUpdateHandler();
         if (!handler) {
-            return finish(
+            return timedFinish(
                 errorEnvelope(`${portal} update`, EXIT.USAGE, {
                     code: 'UPDATE_NOT_CONFIGURED',
                     message:
                         'portal update handler not registered; use ww update via bin bootstrap',
                 }),
-                opts,
-                json,
             );
         }
         const tail = argv.slice(firstPositionalIndex(argv) + 1);
         const result = await safeHandler(`${portal} update`, () => handler(tail, ctx));
-        return finish(result, opts, json);
+        return timedFinish(result);
     }
 
     if (head === 'schema') {
         const toolId = positional[1];
         const cmdName = positional[2];
         if (!toolId || !cmdName) {
-            return finish(
+            return timedFinish(
                 errorEnvelope(`${portal} schema`, EXIT.USAGE, {
                     code: 'USAGE',
                     message: `usage: ${portal} schema <tool> <command> [--json]`,
                 }),
-                opts,
-                json,
             );
         }
         const schemaTool = getRegisteredTool(toolId);
         if (!schemaTool) {
-            return finish(
+            return timedFinish(
                 errorEnvelope(`${portal} schema`, EXIT.USAGE, {
                     code: 'UNKNOWN_TOOL',
                     message: `unknown tool "${toolId}"`,
                 }),
-                opts,
-                json,
             );
         }
         const schemaCmd = schemaTool.commands.find((c) => c.name === cmdName);
         if (!schemaCmd) {
-            return finish(
+            return timedFinish(
                 errorEnvelope(`${portal} schema`, EXIT.USAGE, {
                     code: 'UNKNOWN_COMMAND',
                     message: `unknown command "${cmdName}"`,
                 }),
-                opts,
-                json,
             );
         }
-        return finish(
+        return timedFinish(
             okEnvelope(
                 `${portal} schema ${toolId} ${cmdName}`,
                 commandSchema(schemaTool, schemaCmd),
             ),
-            opts,
-            json,
         );
     }
 
@@ -396,46 +400,40 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
         if (limitRaw != null && limitRaw !== '') {
             const n = Number.parseInt(limitRaw, 10);
             if (!Number.isFinite(n) || n < 1) {
-                return finish(
+                return timedFinish(
                     errorEnvelope(`${portal} search`, EXIT.USAGE, {
                         code: 'USAGE',
                         message: 'usage: ww search "<query>" [--limit N]',
                     }),
-                    opts,
-                    json,
                 );
             }
             limit = n;
         }
         if (!query) {
-            return finish(
+            return timedFinish(
                 errorEnvelope(`${portal} search`, EXIT.USAGE, {
                     code: 'USAGE',
                     message: 'usage: ww search "<query>" [--limit N]',
                 }),
-                opts,
-                json,
             );
         }
         const matches = searchTools(query, listRegisteredTools(), limit, portal);
-        return finish(okEnvelope(`${portal} search`, { query, limit, matches }), opts, json);
+        return timedFinish(okEnvelope(`${portal} search`, { query, limit, matches }));
     }
 
     if (head === 'install' || head === 'uninstall') {
-        return finish(
+        return timedFinish(
             errorEnvelope(`${portal} ${head}`, EXIT.USAGE, {
                 code: 'USE_BIN_INSTALL',
                 message: `use the portal bin script: ww ${head} (symlink to ~/.local/bin/ww)`,
             }),
-            opts,
-            json,
         );
     }
 
     const tool = getRegisteredTool(head);
     if (!tool) {
         const near = nearestToolIds(head);
-        return finish(
+        return timedFinish(
             errorEnvelope(
                 `${portal}`,
                 EXIT.USAGE,
@@ -445,8 +443,6 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
                 },
                 { data: { nearest: near } },
             ),
-            opts,
-            json,
         );
     }
 
@@ -471,14 +467,14 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             }
             return result;
         }
-        return finish(okEnvelope(`${portal} help ${tool.id}`, { help: text }), opts, json);
+        return timedFinish(okEnvelope(`${portal} help ${tool.id}`, { help: text }));
     };
 
     if (toolHelpFlag && !tCmd && toolHelpDelegates && toolHelpCmd) {
         const result = await safeHandler(`${portal} help ${tool.id}`, () =>
             toolHelpCmd.handler([], { ...ctx, toolId: tool.id }),
         );
-        return finish(result, opts, json);
+        return timedFinish(result);
     }
 
     if (!tCmd) {
@@ -487,7 +483,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             const result = await safeHandler(`${portal} ${tool.id}`, () =>
                 defaultHandler(toolTail, { ...ctx, toolId: tool.id }),
             );
-            return finish(result, opts, json);
+            return timedFinish(result);
         }
         return finishGenericToolHelp();
     }
@@ -498,7 +494,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             const result = await safeHandler(`${portal} help ${tool.id}`, () =>
                 toolHelpCmd.handler(helpArgs, { ...ctx, toolId: tool.id }),
             );
-            return finish(result, opts, json);
+            return timedFinish(result);
         }
         return finishGenericToolHelp();
     }
@@ -506,7 +502,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
     const cmd = tool.commands.find((c) => c.name === tCmd);
     if (!cmd) {
         const names = tool.commands.map((c) => c.name);
-        return finish(
+        return timedFinish(
             errorEnvelope(
                 `${portal} ${tool.id}`,
                 EXIT.USAGE,
@@ -516,8 +512,6 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
                 },
                 { data: { commands: names } },
             ),
-            opts,
-            json,
         );
     }
 
@@ -535,7 +529,7 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             const result = await safeHandler(`${portal} help ${tool.id} ${cmd.name}`, () =>
                 cmd.handler(rest, { ...ctx, toolId: tool.id }),
             );
-            return finish(result, opts, json);
+            return timedFinish(result);
         }
         const { help, flags } = buildCommandHelp(portal, tool, cmd);
         const payload = { help, flags, ...commandSchema(tool, cmd) };
@@ -547,11 +541,11 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             }
             return result;
         }
-        return finish(okEnvelope(`${portal} help ${tool.id} ${cmd.name}`, payload), opts, json);
+        return timedFinish(okEnvelope(`${portal} help ${tool.id} ${cmd.name}`, payload));
     }
 
     const result = await safeHandler(`${portal} ${tool.id} ${cmd.name}`, () =>
         cmd.handler(rest, { ...ctx, toolId: tool.id }),
     );
-    return finish(result, opts, json);
+    return timedFinish(result);
 }

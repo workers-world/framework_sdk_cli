@@ -172,4 +172,58 @@ describe('registerTool / search / list', () => {
         const data = result.data as { matches: Array<{ toolId: string }> };
         expect(data.matches.some((m) => m.toolId === 'pgreq')).toBe(true);
     });
+
+    it('finish 写入 duration meta；WW_SLOW_WARN_MS=0 不追加 warning', async () => {
+        registerTool({
+            id: 'pgreq',
+            title: '规划',
+            summary: 'planning',
+            commands: [
+                {
+                    name: 'create',
+                    summary: 'create',
+                    handler: async () => okEnvelope('ww pgreq create', { id: 'x' }),
+                },
+            ],
+        });
+        const result = await runPortal({
+            argv: ['pgreq', 'create', '--json'],
+            noExit: true,
+            env: { WW_SLOW_WARN_MS: '0' },
+            stdout: { write: () => true } as unknown as NodeJS.WritableStream,
+            stderr: { write: () => true } as unknown as NodeJS.WritableStream,
+        });
+        expect(result.ok).toBe(true);
+        expect(typeof result.meta.duration_ms).toBe('number');
+        expect(result.meta.slow_warn_ms).toBeNull();
+        expect(result.warnings).toEqual([]);
+    });
+
+    it('WW_SLOW_WARN_MS 极小预算时成功命令仍 exit 0 且带 SLOW_COMMAND', async () => {
+        registerTool({
+            id: 'pgreq',
+            title: '规划',
+            summary: 'planning',
+            commands: [
+                {
+                    name: 'create',
+                    summary: 'create',
+                    handler: async () => {
+                        await new Promise((r) => setTimeout(r, 5));
+                        return okEnvelope('ww pgreq create', { id: 'x' });
+                    },
+                },
+            ],
+        });
+        const result = await runPortal({
+            argv: ['pgreq', 'create', '--json'],
+            noExit: true,
+            env: { WW_SLOW_WARN_MS: '1' },
+            stdout: { write: () => true } as unknown as NodeJS.WritableStream,
+            stderr: { write: () => true } as unknown as NodeJS.WritableStream,
+        });
+        expect(result.ok).toBe(true);
+        expect(result.meta.exit_code).toBe(0);
+        expect(result.warnings.some((w) => String(w).startsWith('SLOW_COMMAND:'))).toBe(true);
+    });
 });
