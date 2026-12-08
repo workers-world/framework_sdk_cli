@@ -1,7 +1,7 @@
 {
   "name": "framework_sdk_cli",
-  "version": "0.3.0",
-  "description": "Workers-World Agent CLI \u57fa\u5efa\uff1a\u8fdb\u7a0b\u4fe1\u5c01\u3001\u95e8\u6237 runPortal\u3001confirm\u3001WorkerIo \u6620\u5c04\uff08\u65e0\u4e1a\u52a1\u547d\u4ee4\uff09",
+  "version": "0.3.1",
+  "description": "Workers-World Agent CLI 基建：进程信封、门户 runPortal、confirm、WorkerIo 映射（无业务命令）",
   "type": "module",
   "license": "UNLICENSED",
   "scripts": {

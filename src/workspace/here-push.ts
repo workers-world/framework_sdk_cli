@@ -61,6 +61,47 @@ function isTransientPushError(stderr: string, stdout: string): boolean {
     );
 }
 
+/** push 前上游预检：fetch 后看本地落后远端多少（对齐 bulk-push「非快进先 merge」语义） */
+function fetchOrigin(repoRoot: string): { ok: boolean; stderr: string } {
+    const r = git(['fetch', 'origin', '--quiet'], repoRoot);
+    return { ok: r.ok, stderr: r.stderr || r.stdout };
+}
+
+function remoteTipExists(repoRoot: string, branch: string): boolean {
+    return git(['rev-parse', '--verify', '--quiet', `origin/${branch}`], repoRoot).ok;
+}
+
+function behindCount(repoRoot: string, branch: string): number {
+    const r = git(['rev-list', '--count', `HEAD..origin/${branch}`], repoRoot);
+    if (!r.ok || !r.stdout) {
+        return 0;
+    }
+    const n = Number.parseInt(r.stdout, 10);
+    return Number.isFinite(n) ? n : 0;
+}
+
+function upstreamState(
+    repoRoot: string,
+    branch: string,
+): { remoteRef: string | null; behind: number } {
+    if (!remoteTipExists(repoRoot, branch)) {
+        return { remoteRef: null, behind: 0 };
+    }
+    return { remoteRef: `origin/${branch}`, behind: behindCount(repoRoot, branch) };
+}
+
+function mergeRemote(
+    repoRoot: string,
+    remoteRef: string,
+): { ok: boolean; stderr: string; conflicted: boolean } {
+    const r = git(['merge', '--no-edit', remoteRef], repoRoot);
+    return {
+        ok: r.ok,
+        stderr: r.stderr || r.stdout,
+        conflicted: /CONFLICT/.test(`${r.stderr}\n${r.stdout}`),
+    };
+}
+
 function pushOriginHead(repoRoot: string): {
     ok: boolean;
     stdout: string;
@@ -153,6 +194,7 @@ function helpText(): string {
         'here-push — 对 cwd 所在 git 仓 push 当前分支（无需手写分支名）',
         '',
         '默认：先跑本地检查（有则 npm run check，再 npm test），再 git push -u origin HEAD。',
+        'push 前自动 git fetch origin；本地落后远端时先 git merge --no-edit 合入再推。',
         '  --dry-run    只打印将 push 的仓/分支与将跑的脚本，不执行',
         '  --no-test    跳过 check/test，直接 push',
         '  --json       进程信封输出',
@@ -196,6 +238,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     const willCheck = !noTest && Boolean(scripts.check);
     const willTest = !noTest && Boolean(scripts.test);
     const dirty = git(['status', '--porcelain'], repoRoot).stdout !== '';
+    // dry-run 不动网络：用现有 origin/<branch> 本地引用估算（可能略旧）
+    const stale = upstreamState(repoRoot, branch);
 
     const plan = {
         repo: label,
@@ -204,6 +248,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
         remote: 'origin',
         refspec: 'HEAD',
         dirty,
+        behind: stale.behind,
+        upstream: stale.remoteRef,
         runCheck: willCheck,
         runTest: willTest,
         skippedTests: noTest || (!willCheck && !willTest),
@@ -217,6 +263,16 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
             ctx,
             `here-push (dry-run): ${label} → origin/${branch} (git push -u origin HEAD)\n`,
         );
+        if (!stale.remoteRef) {
+            wtWriteStdout(ctx, '  upstream: 无远端分支（将作为新分支推送）\n');
+        } else if (stale.behind > 0) {
+            wtWriteStdout(
+                ctx,
+                `  would merge: ${stale.remoteRef}（本地落后 ${stale.behind} 个提交）\n`,
+            );
+        } else {
+            wtWriteStdout(ctx, `  upstream: ${stale.remoteRef}（无落后）\n`);
+        }
         if (dirty) {
             wtWriteStderr(ctx, 'WARN: 工作区有未提交改动；push 仍只推已提交的 tip\n');
         }
@@ -237,6 +293,42 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
 
     if (dirty) {
         wtWriteStderr(ctx, 'WARN: 工作区有未提交改动；push 仍只推已提交的 tip\n');
+    }
+
+    wtWriteStderr(ctx, `→ git fetch origin (${label})\n`);
+    const fetched = fetchOrigin(repoRoot);
+    let behind = stale.behind;
+    let mergedFrom: string | null = null;
+    if (fetched.ok) {
+        const upstream = upstreamState(repoRoot, branch);
+        behind = upstream.behind;
+        if (!upstream.remoteRef) {
+            wtWriteStderr(ctx, `NOTE: 远端无 ${branch}，跳过预检（将作为新分支推送）\n`);
+        } else if (upstream.behind > 0) {
+            wtWriteStderr(
+                ctx,
+                `→ git merge --no-edit ${upstream.remoteRef}（本地落后 ${upstream.behind} 个提交，先合入再推）\n`,
+            );
+            const merged = mergeRemote(repoRoot, upstream.remoteRef);
+            if (!merged.ok) {
+                wtWriteStderr(ctx, `${merged.stderr}\n`);
+                return wtErr(
+                    ctx,
+                    sub,
+                    EXIT.UNKNOWN,
+                    {
+                        code: merged.conflicted ? 'MERGE_CONFLICT' : 'MERGE_FAILED',
+                        message: merged.conflicted
+                            ? `与 ${upstream.remoteRef} 合并冲突；解决冲突后重跑 ww wt here-push`
+                            : `merge ${upstream.remoteRef} 失败；已中止 push`,
+                    },
+                    { ...plan, behind: upstream.behind, phase: 'merge' },
+                );
+            }
+            mergedFrom = upstream.remoteRef;
+        }
+    } else {
+        wtWriteStderr(ctx, `WARN: git fetch origin 失败，跳过上游预检（${fetched.stderr}）\n`);
     }
 
     const inherit = !ctx.json;
@@ -324,6 +416,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     const summary = {
         dryRun: false,
         ...plan,
+        behind,
+        merged: mergedFrom,
         attempts: pushed.attempts,
         pushed: true,
     };

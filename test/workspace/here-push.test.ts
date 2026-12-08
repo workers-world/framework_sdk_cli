@@ -135,4 +135,58 @@ describe('ww wt here-push', () => {
             rmSync(empty, { recursive: true, force: true });
         }
     });
+
+    it('本地落后远端时先 merge 再 push', async () => {
+        const extras: string[] = [];
+        const originRoot = mkdtempSync(join(tmpdir(), 'ww-here-push-origin-'));
+        extras.push(originRoot);
+        try {
+            execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], { cwd: originRoot });
+            execFileSync('git', ['remote', 'add', 'origin', originRoot], { cwd: repo.root });
+            execFileSync('git', ['push', '-u', 'origin', 'dev_00_01_00'], { cwd: repo.root });
+
+            const peer = mkdtempSync(join(tmpdir(), 'ww-here-push-peer-'));
+            extras.push(peer);
+            execFileSync('git', ['clone', originRoot, peer], { cwd: tmpdir() });
+            execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: peer });
+            execFileSync('git', ['config', 'user.name', 'test'], { cwd: peer });
+            execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: peer });
+            writeFileSync(join(peer, 'remote.txt'), 'from-remote\n');
+            execFileSync('git', ['add', '.'], { cwd: peer });
+            execFileSync('git', ['commit', '-m', 'remote change'], { cwd: peer });
+            execFileSync('git', ['push'], { cwd: peer });
+
+            writeFileSync(join(repo.root, 'local.txt'), 'local\n');
+            execFileSync('git', ['add', '.'], { cwd: repo.root });
+            execFileSync('git', ['commit', '-m', 'local change'], { cwd: repo.root });
+
+            const result = await runPortal({
+                argv: ['wt', 'here-push', '--json', '--no-test'],
+                noExit: true,
+                stdout: nullIo(),
+                stderr: nullIo(),
+            });
+            expect(result.ok).toBe(true);
+            const data = result.data as { behind: number; merged: string | null; pushed: boolean };
+            expect(data.behind).toBe(1);
+            expect(data.merged).toBe('origin/dev_00_01_00');
+            expect(data.pushed).toBe(true);
+            // 远端 tip 同时含远端新提交与本地提交（merge 后推上去了）
+            expect(
+                execFileSync('git', ['show', 'origin/dev_00_01_00:remote.txt'], {
+                    cwd: repo.root,
+                }).toString(),
+            ).toContain('from-remote');
+            expect(
+                execFileSync('git', ['show', 'origin/dev_00_01_00:local.txt'], {
+                    cwd: repo.root,
+                }).toString(),
+            ).toContain('local');
+        } finally {
+            process.chdir(repo.root);
+            for (const p of extras) {
+                rmSync(p, { recursive: true, force: true });
+            }
+        }
+    });
 });
