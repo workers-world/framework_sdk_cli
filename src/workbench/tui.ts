@@ -3,7 +3,6 @@ import { handoffPreparedPacket } from '../portal/agent-packet.js';
 import {
     listQueued,
     loadReviewInbox,
-    markApproved,
     markDoneAndAdvanceCursor,
     saveReviewInbox,
     setItemStatus,
@@ -151,12 +150,7 @@ export async function runWorkbenchTui(opts: RunTuiOptions): Promise<void> {
                     rl.question('', (a) => res(a));
                 });
                 if (/^y(es)?$/i.test(ans.trim())) {
-                    const store = loadReviewInbox(opts.home);
-                    markApproved(
-                        store,
-                        batch.map((b) => b.id),
-                    );
-                    saveReviewInbox(store, opts.home);
+                    // 先 handoff 再落账：中断不会把项卡在 approved（无命令可复位）
                     if (opts.onReview) {
                         await opts.onReview(batch);
                     } else {
@@ -169,9 +163,6 @@ export async function runWorkbenchTui(opts: RunTuiOptions): Promise<void> {
                         });
                     }
                     const after = loadReviewInbox(opts.home);
-                    for (const b of batch) {
-                        setItemStatus(after, b.id, 'reviewing');
-                    }
                     markDoneAndAdvanceCursor(after, batch);
                     saveReviewInbox(after, opts.home);
                 }
