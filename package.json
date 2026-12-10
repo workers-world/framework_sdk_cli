@@ -1,6 +1,6 @@
 {
   "name": "framework_sdk_cli",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Workers-World Agent CLI 基建：进程信封、门户 runPortal、confirm、WorkerIo 映射（无业务命令）",
   "type": "module",
   "license": "UNLICENSED",
@@ -55,6 +55,14 @@
     "./update": {
       "import": "./dist/update/index.js",
       "types": "./dist/update/index.d.ts"
+    },
+    "./admission": {
+      "import": "./dist/admission/index.js",
+      "types": "./dist/admission/index.d.ts"
+    },
+    "./workbench": {
+      "import": "./dist/workbench/index.js",
+      "types": "./dist/workbench/index.d.ts"
     },
     "./package.json": "./package.json"
   },

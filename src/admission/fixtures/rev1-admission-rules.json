@@ -1,0 +1,158 @@
+{
+    "rules": [
+        {
+            "id": "release_dev_to_master",
+            "when": {
+                "and": [
+                    { "field": "base.ref", "op": "eq", "value": "master" },
+                    {
+                        "or": [
+                            {
+                                "field": "head.ref",
+                                "op": "regex",
+                                "value": "^dev_\\d{2}_\\d{2}_\\d{2}\\b"
+                            },
+                            {
+                                "field": "title",
+                                "op": "regex",
+                                "value": "^release:\\s*dev_\\d{2}_\\d{2}_\\d{2}\\b.+\\s*[→\\-–—>]+\\s*master\\b",
+                                "i": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "id": "auto_version_bump",
+            "when": {
+                "or": [
+                    { "field": "head.ref", "op": "glob", "value": "bot/*version-bump*" },
+                    { "field": "title", "op": "contains", "value": "[skip version-bump]" },
+                    {
+                        "field": "title",
+                        "op": "regex",
+                        "value": "^chore\\(\\s*deps\\s*\\):\\s*bump\\b",
+                        "i": true
+                    },
+                    {
+                        "field": "body",
+                        "op": "regex",
+                        "value": "^chore\\(\\s*deps\\s*\\):\\s*bump\\b",
+                        "i": true
+                    },
+                    {
+                        "and": [
+                            { "files": { "only": ["package.json"] } },
+                            { "files": { "count": { "lte": 1 } } },
+                            {
+                                "field": "title",
+                                "op": "regex",
+                                "value": "^chore:\\s*release\\b",
+                                "i": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "id": "empty_diff",
+            "enabled": true,
+            "when": {
+                "or": [
+                    { "files": { "count": { "eq": 0 } } },
+                    { "and": [{ "files": { "count": { "lte": 0 } } }] }
+                ]
+            }
+        },
+        {
+            "id": "workflow_only_tiny",
+            "enabled": true,
+            "when": {
+                "and": [
+                    { "files": { "onlyGlob": [".github/**"] } },
+                    { "files": { "changes": { "lte": 5 } } }
+                ]
+            }
+        },
+        {
+            "id": "ci_billing_runner_nudge",
+            "enabled": false,
+            "when": {
+                "and": [
+                    { "files": { "onlyGlob": [".github/workflows/**"] } },
+                    {
+                        "or": [
+                            { "field": "title", "op": "contains", "value": "self-hosted" },
+                            {
+                                "field": "title",
+                                "op": "contains",
+                                "value": "Create GitHub Release"
+                            },
+                            {
+                                "field": "title",
+                                "op": "regex",
+                                "value": "undeclared\\s+.*API_KEY",
+                                "i": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "id": "npm_manifest_lock_only",
+            "enabled": true,
+            "when": {
+                "files": {
+                    "onlyGlob": [
+                        "**/package.json",
+                        "**/package-lock.json",
+                        "**/yarn.lock",
+                        "**/pnpm-lock.yaml",
+                        "**/bun.lock",
+                        "**/bun.lockb"
+                    ]
+                }
+            }
+        },
+        {
+            "id": "wrangler_compat_date_only",
+            "enabled": true,
+            "when": {
+                "files": {
+                    "onlyGlob": ["**/wrangler.toml", "**/wrangler.jsonc"],
+                    "patchLineRegex": [
+                        "^\\s*compatibility_date\\s*=\\s*[\"']?\\d{4}-\\d{2}-\\d{2}[\"']?\\s*$",
+                        "^\\s*\"compatibility_date\"\\s*:\\s*[\"']\\d{4}-\\d{2}-\\d{2}[\"']\\s*,?\\s*$"
+                    ]
+                }
+            }
+        },
+        {
+            "id": "actions_bundle_pins",
+            "enabled": true,
+            "when": {
+                "or": [
+                    { "field": "title", "op": "contains", "value": "[skip actions-release]" },
+                    {
+                        "and": [
+                            {
+                                "field": "repo",
+                                "op": "eq",
+                                "value": "workers-world/worker-actions"
+                            },
+                            {
+                                "field": "title",
+                                "op": "regex",
+                                "value": "^chore:\\s*actions\\s+bundle\\b",
+                                "i": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    ]
+}

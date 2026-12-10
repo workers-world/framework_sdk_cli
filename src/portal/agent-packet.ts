@@ -9,7 +9,7 @@ import {
     statSync,
     writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProcessEnvelope } from '../envelope/index.js';
 import { classifyCommandFamily, hasSlowCommandWarning, SLOW_COMMAND_PREFIX } from './slow-warn.js';
@@ -22,11 +22,11 @@ export const AGENT_CONFIG_FILENAME = '.ww-agent.json';
 
 /** `.ww-agent.json` 字段（工作区根；gitignore，不提交） */
 export interface AgentConfig {
-    /** 显式 agent 命令模板（置顶；占位 `{prompt}` / `{prompt_file}` / `{cursor_deeplink}`） */
+    /** 显式 agent 命令模板（置顶；占位 `{prompt}` / `{prompt_file}` / `{short_prompt}` / `{cursor_deeplink}` / `{opencode_deeplink}`） */
     agent_cmd: string | null;
     /**
      * 多候选时的默认项（稳定 id，勿用列表序号——序号随探测结果变）：
-     * `opencode` | `cursor-agent` | `cursor` | `claude` | `agent_cmd`；
+     * `opencode` | `opencode-desktop` | `cursor-agent` | `cursor` | `claude` | `agent_cmd`；
      * 也接受展示名子串（如 `客户端`）。
      */
     default_agent: string | null;
@@ -385,15 +385,26 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
 }
 
 /**
- * 已知本地 agent 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH 探测 probeCmd）。
+ * 已知本地 agent 探测表（薄适配：.ww-agent.json agent_cmd 显式配置置顶；按 PATH / 桌面 app 探测）。
  * - id = probeCmd，供 default_agent 稳定匹配（勿用展示序号）
  * - opencode / cursor-agent / claude：终端 agent CLI（stdio inherit 交互接管）
- * - cursor 客户端：官方 deeplink `cursor://anysphere.cursor-deeplink/prompt?text=…`
- *   （打开 IDE 客户端、反馈包预填 chat 框，等人确认发送——deeplink 从不自动执行）；
- *   URL 总长上限 10,000 字符，超限截断 + 完整包进剪贴板。
+ * - opencode CLI：只传短提示 + `--log-level error`，勿把整包灌进命令行/终端
+ * - opencode / cursor 客户端：官方 deeplink 预填 composer（等人确认发送——从不自动执行）
  */
 const KNOWN_AGENTS: Array<{ id: string; name: string; probeCmd: string; template: string }> = [
-    { id: 'opencode', name: 'opencode', probeCmd: 'opencode', template: "opencode run '{prompt}'" },
+    {
+        id: 'opencode',
+        name: 'opencode（终端）',
+        probeCmd: 'opencode',
+        // 短提示 + 降日志：整包已落盘，agent 自行读文件；勿 `run '{prompt}'` 刷屏
+        template: "opencode --log-level error run '{short_prompt}'",
+    },
+    {
+        id: 'opencode-desktop',
+        name: 'opencode（客户端，确认后发送）',
+        probeCmd: 'opencode-desktop',
+        template: "open '{opencode_deeplink}'",
+    },
     {
         id: 'cursor-agent',
         name: 'cursor-agent（终端）',
@@ -408,6 +419,22 @@ const KNOWN_AGENTS: Array<{ id: string; name: string; probeCmd: string; template
     },
     { id: 'claude', name: 'claude', probeCmd: 'claude', template: "claude -p '{prompt}'" },
 ];
+
+/** macOS OpenCode Desktop（`/Applications` 或 `~/Applications`） */
+export function isOpenCodeDesktopInstalled(): boolean {
+    return (
+        existsSync('/Applications/OpenCode.app') ||
+        existsSync(join(homedir(), 'Applications', 'OpenCode.app'))
+    );
+}
+
+/** 默认探测：PATH 上的 CLI；`opencode-desktop` 认本机 OpenCode.app */
+export function defaultAgentProbe(cmd: string): boolean {
+    if (cmd === 'opencode-desktop') {
+        return isOpenCodeDesktopInstalled();
+    }
+    return spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).status === 0;
+}
 
 /** 反馈包落盘目录名（工作区根下；本地文件，meta 仓忽略规则天然不提交） */
 export const PACKET_DIRNAME = '.ww-agent-packets';
@@ -502,8 +529,21 @@ export function buildCursorDeeplink(shortPrompt: string): string {
     return `cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(shortPrompt)}`;
 }
 
+/**
+ * OpenCode Desktop deeplink：`opencode://new-session?directory=&prompt=`
+ * prompt 预填 composer、不自动发送；directory 为工作区绝对路径（缺省则仅 prompt）。
+ */
+export function buildOpenCodeDeeplink(shortPrompt: string, directory: string | null): string {
+    const q = new URLSearchParams();
+    if (directory && directory.trim() !== '') {
+        q.set('directory', directory);
+    }
+    q.set('prompt', shortPrompt);
+    return `opencode://new-session?${q.toString()}`;
+}
+
 export interface AgentOption {
-    /** 稳定 id：`agent_cmd` 或 probeCmd（`opencode` / `cursor-agent` / `cursor` / `claude`） */
+    /** 稳定 id：`agent_cmd` 或 probeCmd（`opencode` / `opencode-desktop` / `cursor-agent` / `cursor` / `claude`） */
     id: string;
     name: string;
     template: string;
@@ -511,13 +551,12 @@ export interface AgentOption {
 }
 
 /**
- * 列出全部可用 agent（显式 agent_cmd 置顶 + 探测命中的已知 CLI，保持表序）；
+ * 列出全部可用 agent（显式 agent_cmd 置顶 + 探测命中的已知 CLI/桌面，保持表序）；
  * 多个命中时由用户选择，不自动取首个。
  */
 export function detectAgentOptions(
     explicit: string | null,
-    probe: (cmd: string) => boolean = (c) =>
-        spawnSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).status === 0,
+    probe: (cmd: string) => boolean = defaultAgentProbe,
 ): AgentOption[] {
     const out: AgentOption[] = [];
     if (explicit) {
@@ -578,14 +617,21 @@ export function handoffPacket(
         const packetPath =
             io.packetPath ??
             join(mkdtempSync(join(tmpdir(), 'ww-agent-packets-')), `ww-${Date.now()}-packet.md`);
+        const workspaceRoot = io.workspaceRoot ?? null;
+        const shortPrompt = buildShortPrompt(packetPath, workspaceRoot);
         const cmd = agentTemplate
             .replace(/\{prompt_file\}/g, packetPath)
-            .replace(
-                /\{cursor_deeplink\}/g,
-                buildCursorDeeplink(buildShortPrompt(packetPath, io.workspaceRoot ?? null)),
-            )
+            .replace(/\{short_prompt\}/g, shortPrompt)
+            .replace(/\{cursor_deeplink\}/g, buildCursorDeeplink(shortPrompt))
+            .replace(/\{opencode_deeplink\}/g, buildOpenCodeDeeplink(shortPrompt, workspaceRoot))
             .replace(/\{prompt\}/g, packet);
-        out.write(`\n（拉起 ${cmd.split(' ')[0]} 处理…）\n`);
+        // 只报 agent 名，勿把短提示/deeplink/整包回显到终端
+        const agentLabel = cmd.startsWith('open ')
+            ? agentTemplate.includes('opencode_deeplink')
+                ? 'opencode'
+                : 'cursor'
+            : (cmd.split(/\s+/)[0] ?? 'agent');
+        out.write(`\n（拉起 ${agentLabel} 处理…）\n`);
         spawnSync('bash', ['-c', cmd], { stdio: 'inherit' });
         return { channel: 'agent' };
     }
@@ -596,6 +642,58 @@ export function handoffPacket(
     }
     out.write(`\n（剪贴板不可用；反馈包如下，手动复制）\n\n${packet}\n`);
     return { channel: 'stdout' };
+}
+
+/**
+ * 已确认的反馈包移交（不绑失败信封）：选 agent → 落盘 → handoffPacket。
+ * 用于 workbench review 等「人已批准、再拉 OpenCode」路径。
+ */
+export async function handoffPreparedPacket(
+    packet: string,
+    io: {
+        workspaceRoot: string | null;
+        stdout: { write(s: string): boolean };
+        stdin?: NodeJS.ReadStream;
+        probe?: (cmd: string) => boolean;
+        cmdHint?: string;
+        /** 非交互：直接用 default_agent / 首个探测到的 agent，不问选 */
+        autoPickAgent?: boolean;
+    },
+): Promise<{ channel: 'agent' | 'clipboard' | 'stdout' }> {
+    const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
+    const options = detectAgentOptions(cfg.agent_cmd, io.probe);
+    let template: string | null = null;
+    if (options.length === 1 || (options.length > 1 && io.autoPickAgent)) {
+        const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
+        template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
+    } else if (options.length > 1) {
+        const readLine = createLineReader(io.stdin ?? process.stdin);
+        const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
+        io.stdout.write('可用 agent：\n');
+        options.forEach((o, i) => {
+            const mark = i === defaultIdx && cfg.default_agent ? '（默认）' : '';
+            io.stdout.write(
+                `  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}${mark}\n`,
+            );
+        });
+        io.stdout.write(`选择 [${defaultIdx + 1}]: `);
+        const sel = await readLine();
+        const trimmed = sel.trim();
+        if (trimmed === '') {
+            template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        } else {
+            const idx = Number.parseInt(trimmed, 10);
+            const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
+            template =
+                picked?.template ?? options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        }
+    }
+    const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
+    return handoffPacket(packet, template, {
+        stdout: io.stdout,
+        packetPath,
+        workspaceRoot: io.workspaceRoot,
+    });
 }
 
 /**

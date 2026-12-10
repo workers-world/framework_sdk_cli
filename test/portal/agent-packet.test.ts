@@ -15,6 +15,7 @@ import { EXIT, errorEnvelope, okEnvelope } from '../../src/envelope/index.js';
 import {
     AGENT_CONFIG_FILENAME,
     buildCursorDeeplink,
+    buildOpenCodeDeeplink,
     buildRerunCommand,
     detectAgentOptions,
     handoffPacket,
@@ -253,7 +254,10 @@ describe('agent-packet', () => {
     });
 
     it('detectAgentOptions: 显式配置置顶 + 全部命中的已知 agent（保持表序，不自动取首个）', () => {
-        const opts = detectAgentOptions("my-agent '{prompt}'", (c) => c !== 'opencode');
+        const opts = detectAgentOptions(
+            "my-agent '{prompt}'",
+            (c) => c !== 'opencode' && c !== 'opencode-desktop',
+        );
         expect(opts).toEqual([
             {
                 id: 'agent_cmd',
@@ -276,25 +280,31 @@ describe('agent-packet', () => {
             { id: 'claude', name: 'claude', template: "claude -p '{prompt}'", via: 'detected' },
         ]);
         expect(detectAgentOptions(null, () => true).map((o) => o.name)).toEqual([
-            'opencode',
+            'opencode（终端）',
+            'opencode（客户端，确认后发送）',
             'cursor-agent（终端）',
             'cursor（客户端，确认后发送）',
             'claude',
         ]);
         expect(detectAgentOptions(null, () => false)).toEqual([]);
+        const oc = detectAgentOptions(null, () => true).find((o) => o.id === 'opencode');
+        expect(oc?.template).toContain('--log-level error');
+        expect(oc?.template).toContain('{short_prompt}');
+        expect(oc?.template).not.toContain('{prompt}');
     });
 
     it('resolveDefaultAgentIndex: 按 id / 展示名子串匹配；未命中回退 0', () => {
         const opts = detectAgentOptions(null, () => true);
-        expect(resolveDefaultAgentIndex(opts, 'cursor')).toBe(2);
-        expect(resolveDefaultAgentIndex(opts, 'cursor-agent')).toBe(1);
-        expect(resolveDefaultAgentIndex(opts, '客户端')).toBe(2);
-        expect(resolveDefaultAgentIndex(opts, 'claude')).toBe(3);
+        expect(resolveDefaultAgentIndex(opts, 'cursor')).toBe(3);
+        expect(resolveDefaultAgentIndex(opts, 'cursor-agent')).toBe(2);
+        expect(resolveDefaultAgentIndex(opts, 'opencode-desktop')).toBe(1);
+        expect(resolveDefaultAgentIndex(opts, '客户端')).toBe(1); // 先命中 opencode 客户端
+        expect(resolveDefaultAgentIndex(opts, 'claude')).toBe(4);
         expect(resolveDefaultAgentIndex(opts, null)).toBe(0);
         expect(resolveDefaultAgentIndex(opts, 'no-such-agent')).toBe(0);
         const withCmd = detectAgentOptions("x '{prompt}'", () => true);
         expect(resolveDefaultAgentIndex(withCmd, 'agent_cmd')).toBe(0);
-        expect(resolveDefaultAgentIndex(withCmd, 'cursor')).toBe(3);
+        expect(resolveDefaultAgentIndex(withCmd, 'cursor')).toBe(4);
     });
 
     it('buildCursorDeeplink: 短提示词直编（无截断逻辑——长度问题由落盘文件解决）', () => {
@@ -305,7 +315,20 @@ describe('agent-packet', () => {
         expect(decodeURIComponent(short.replace(/.*\?text=/, ''))).toContain('.ww-agent-packets');
         expect(short.length).toBeLessThan(500);
     });
-    it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file} / {cursor_deeplink}）', () => {
+
+    it('buildOpenCodeDeeplink: directory + 短 prompt，不带整包正文', () => {
+        const dl = buildOpenCodeDeeplink(
+            '请处理 ww 反馈包：/tmp/.ww-agent-packets/ww-20261202-120000-wt-pull.md',
+            '/Users/me/ws',
+        );
+        expect(dl.startsWith('opencode://new-session?')).toBe(true);
+        const q = new URL(dl).searchParams;
+        expect(q.get('directory')).toBe('/Users/me/ws');
+        expect(q.get('prompt')).toContain('.ww-agent-packets');
+        expect(q.get('prompt')).not.toContain('PACKET');
+    });
+
+    it('handoffPacket: agent_cmd 模板替换（{prompt} / {prompt_file} / {short_prompt} / deeplink）', () => {
         const root = tmpRoot();
         const cmd = `cat '{prompt_file}' > ${join(root, 'got.txt')} && echo '{prompt}' >> ${join(root, 'got.txt')}`;
         mkdirSync(join(root, '.ww-agent-packets'), { recursive: true });
@@ -336,6 +359,30 @@ describe('agent-packet', () => {
         expect(dl).toContain('cursor://anysphere.cursor-deeplink/prompt?text=');
         expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).toContain('.ww-agent-packets');
         expect(decodeURIComponent(dl.replace(/.*\?text=/, ''))).not.toContain('PACKET-123');
+
+        // {short_prompt} / {opencode_deeplink}：短提示，终端不回显整包
+        const chunks: string[] = [];
+        const r3 = handoffPacket(
+            'PACKET-123',
+            `echo '{short_prompt}' > ${join(root, 'sp.txt')} && echo '{opencode_deeplink}' > ${join(root, 'oc.txt')}`,
+            {
+                stdout: {
+                    write: (s: string) => {
+                        chunks.push(s);
+                        return true;
+                    },
+                },
+                packetPath,
+                workspaceRoot: root,
+            },
+        );
+        expect(r3).toEqual({ channel: 'agent' });
+        expect(chunks.join('')).not.toContain('PACKET-123');
+        expect(readFileSync(join(root, 'sp.txt'), 'utf8')).toContain('.ww-agent-packets');
+        expect(readFileSync(join(root, 'sp.txt'), 'utf8')).not.toContain('PACKET-123');
+        const oc = readFileSync(join(root, 'oc.txt'), 'utf8').trim();
+        expect(oc.startsWith('opencode://new-session?')).toBe(true);
+        expect(new URL(oc).searchParams.get('directory')).toBe(root);
     });
 
     it('handoffPacket: 无模板（用户未选/无可用）→ 剪贴板或 stdout（环境分支），包不丢', () => {
@@ -401,7 +448,7 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
         const out = chunks.join('');
         expect(out).toContain('可用 agent');
         expect(out).toContain('1. agent_cmd');
-        expect(out).toContain('2. opencode');
+        expect(out).toContain('2. opencode（终端）');
         expect(out).toContain('选择 [1]:');
         expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
     }, 15_000);
@@ -427,15 +474,17 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
                 },
             },
             stdin,
-            // agent_cmd + opencode + cursor → 默认 cursor = 第 3 项
-            probe: (c) => c === 'opencode' || c === 'cursor',
+            // agent_cmd + opencode + opencode-desktop + cursor → 默认 cursor = 第 4 项
+            probe: (c) => c === 'opencode' || c === 'opencode-desktop' || c === 'cursor',
         });
-        // 改选 1=agent_cmd（避免真跑 open deeplink）；仍校验默认提示为 [3]
+        // 改选 1=agent_cmd（避免真跑 open deeplink）；仍校验默认提示为 [4]
         stdin.write('y\n1\n');
         await p;
         const out = chunks.join('');
-        expect(out).toContain('3. cursor（客户端，确认后发送）（默认）');
-        expect(out).toContain('选择 [3]:');
+        expect(out).toContain('2. opencode（终端）');
+        expect(out).toContain('3. opencode（客户端，确认后发送）');
+        expect(out).toContain('4. cursor（客户端，确认后发送）（默认）');
+        expect(out).toContain('选择 [4]:');
         expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
 
         // 回车 → 默认项（此处用 agent_cmd 作默认，避免拉起外部 CLI）

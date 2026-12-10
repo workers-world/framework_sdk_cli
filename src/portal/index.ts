@@ -1,4 +1,17 @@
 export {
+    AGENT_CONFIG_FILENAME,
+    type AgentConfig,
+    type AgentOption,
+    detectAgentOptions,
+    handoffPacket,
+    handoffPreparedPacket,
+    PACKET_DIRNAME,
+    promptAndHandoff,
+    readAgentConfig,
+    shouldPromptAgent,
+    writePacketFile,
+} from './agent-packet.js';
+export {
     clearDiscoverState,
     type DiscoverIssue,
     type LoadToolsResult,

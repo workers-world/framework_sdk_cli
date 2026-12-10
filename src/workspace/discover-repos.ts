@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, type Stats, statSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, type Stats, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const DEFAULT_EXCLUDE = new Set(['cloudflare-docs']);
@@ -8,13 +8,22 @@ function isExcluded(name: string, extra: Set<string>): boolean {
     return DEFAULT_EXCLUDE.has(name) || extra.has(name);
 }
 
+/** macOS: /var vs /private/var — compare realpath so tmpdir repos still count. */
+function samePath(a: string, b: string): boolean {
+    try {
+        return realpathSync(a) === realpathSync(b);
+    } catch {
+        return a === b;
+    }
+}
+
 function isStandaloneGitRepo(dir: string): boolean {
     try {
         const top = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
         }).trim();
-        return top === dir;
+        return samePath(top, dir);
     } catch {
         return false;
     }
