@@ -239,7 +239,7 @@ After=default.target
 [Service]
 Type=simple
 WorkingDirectory=${opts.workspaceRoot}
-ExecStart=${opts.wwBin} wb daemon --workspace ${opts.workspaceRoot}
+ExecStart="${opts.wwBin}" wb daemon --workspace "${opts.workspaceRoot}"
 Restart=on-failure
 
 [Install]
