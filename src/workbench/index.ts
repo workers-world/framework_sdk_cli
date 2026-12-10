@@ -27,6 +27,15 @@ export {
 export { buildReviewPacket } from './review-packet.js';
 export { collectCommitCandidates, type RunScanOptions, runReviewScan } from './scan.js';
 export { type RunTuiOptions, runWorkbenchTui } from './tui.js';
+export {
+    buildVisibleRows,
+    groupByRepo,
+    type RepoGroup,
+    repoSelectionState,
+    resolveBatch,
+    type TuiRow,
+    toggleRowSelection,
+} from './tui-model.js';
 export type {
     ReviewInboxItem,
     ReviewInboxStore,
