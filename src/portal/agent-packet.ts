@@ -645,6 +645,58 @@ export function handoffPacket(
 }
 
 /**
+ * 已确认的反馈包移交（不绑失败信封）：选 agent → 落盘 → handoffPacket。
+ * 用于 workbench review 等「人已批准、再拉 OpenCode」路径。
+ */
+export async function handoffPreparedPacket(
+    packet: string,
+    io: {
+        workspaceRoot: string | null;
+        stdout: { write(s: string): boolean };
+        stdin?: NodeJS.ReadStream;
+        probe?: (cmd: string) => boolean;
+        cmdHint?: string;
+        /** 非交互：直接用 default_agent / 首个探测到的 agent，不问选 */
+        autoPickAgent?: boolean;
+    },
+): Promise<{ channel: 'agent' | 'clipboard' | 'stdout' }> {
+    const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
+    const options = detectAgentOptions(cfg.agent_cmd, io.probe);
+    let template: string | null = null;
+    if (options.length === 1 || (options.length > 1 && io.autoPickAgent)) {
+        const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
+        template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
+    } else if (options.length > 1) {
+        const readLine = createLineReader(io.stdin ?? process.stdin);
+        const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
+        io.stdout.write('可用 agent：\n');
+        options.forEach((o, i) => {
+            const mark = i === defaultIdx && cfg.default_agent ? '（默认）' : '';
+            io.stdout.write(
+                `  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}${mark}\n`,
+            );
+        });
+        io.stdout.write(`选择 [${defaultIdx + 1}]: `);
+        const sel = await readLine();
+        const trimmed = sel.trim();
+        if (trimmed === '') {
+            template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        } else {
+            const idx = Number.parseInt(trimmed, 10);
+            const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
+            template =
+                picked?.template ?? options[defaultIdx]?.template ?? options[0]?.template ?? null;
+        }
+    }
+    const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
+    return handoffPacket(packet, template, {
+        stdout: io.stdout,
+        packetPath,
+        workspaceRoot: io.workspaceRoot,
+    });
+}
+
+/**
  * finish 钩子：TTY 交互问一次，确认后移交。非 TTY / 用户拒绝 → 静默。
  * @param {ProcessEnvelope} envelope
  * @param {{ workspaceRoot: string | null; stdout: { write(s: string): boolean }; stdin?: NodeJS.ReadStream }} io

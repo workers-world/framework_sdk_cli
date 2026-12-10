@@ -8,6 +8,7 @@
  * - portal/    registerTool / runPortal
  * - search/    门户级 search 引擎
  */
+export * from './admission/index.js';
 export * from './argv/index.js';
 export * from './check/index.js';
 export * from './cli/color.js';
@@ -16,4 +17,5 @@ export * from './http/index.js';
 export * from './portal/index.js';
 export * from './search/index.js';
 export * from './update/index.js';
+export * from './workbench/index.js';
 export * from './workspace/index.js';

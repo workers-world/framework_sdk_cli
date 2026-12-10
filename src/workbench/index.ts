@@ -1,0 +1,36 @@
+export {
+    type DaemonMeta,
+    type DaemonOptions,
+    isDaemonAlive,
+    launchdPlist,
+    readDaemonMeta,
+    runWorkbenchDaemon,
+    systemdUserUnit,
+} from './daemon.js';
+export {
+    itemId,
+    listQueued,
+    loadReviewInbox,
+    markApproved,
+    markDoneAndAdvanceCursor,
+    saveReviewInbox,
+    setItemStatus,
+    upsertItem,
+} from './inbox.js';
+export {
+    daemonMetaPath,
+    daemonPidPath,
+    daemonSocketPath,
+    reviewInboxPath,
+    workbenchCacheDir,
+} from './paths.js';
+export { buildReviewPacket } from './review-packet.js';
+export { collectCommitCandidates, type RunScanOptions, runReviewScan } from './scan.js';
+export { type RunTuiOptions, runWorkbenchTui } from './tui.js';
+export type {
+    ReviewInboxItem,
+    ReviewInboxStore,
+    ReviewItemStatus,
+    ScanCommitCandidate,
+    ScanResult,
+} from './types.js';

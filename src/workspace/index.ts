@@ -1,6 +1,11 @@
 export { catalogIds, findTool, WORKSPACE_CATALOG, type WorkspaceTool } from './catalog.js';
 export { workspaceExtraRootStarts } from './config.js';
 export {
+    discoverWorkerPackageRepos,
+    discoverWorkspaceRepos,
+    type WorkspaceRepo,
+} from './discover-repos.js';
+export {
     assertValidWtPortalExtensions,
     findWtExtension,
     invokeWtExtension,
