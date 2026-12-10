@@ -62,6 +62,8 @@ export interface ScanResult {
     queued: number;
     skipped: number;
     alreadyKnown: number;
+    /** Queued items dropped because SHA is already on @{upstream}. */
+    prunedSynced: number;
     newQueuedIds: string[];
     items: ReviewInboxItem[];
 }

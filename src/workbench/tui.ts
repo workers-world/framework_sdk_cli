@@ -8,6 +8,7 @@ import {
     setItemStatus,
 } from './inbox.js';
 import { buildReviewPacket } from './review-packet.js';
+import { pruneSyncedQueued } from './scan.js';
 import {
     buildVisibleRows,
     groupByRepo,
@@ -18,12 +19,21 @@ import {
 } from './tui-model.js';
 import type { ReviewInboxItem } from './types.js';
 
+const COL = {
+    repo: 22,
+    sha: 7,
+    author: 10,
+    when: 11,
+    diff: 10,
+    subject: 36,
+} as const;
+
 function setTitle(n: number, selected: number): void {
     if (!process.stdout.isTTY) {
         return;
     }
     const sel = selected > 0 ? ` · ${selected} sel` : '';
-    process.stdout.write(`\x1b]0;ww wb · ${n} queued${sel}\x07`);
+    process.stdout.write(`\x1b]0;ww wb · ${n} unpushed${sel}\x07`);
 }
 
 function bell(): void {
@@ -42,6 +52,25 @@ function checkMark(state: 'none' | 'some' | 'all' | boolean): string {
     return '[ ]';
 }
 
+function pad(s: string, n: number): string {
+    return s.padEnd(n).slice(0, n);
+}
+
+function formatWhen(iso: string): string {
+    if (!iso) {
+        return '';
+    }
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+        return iso.slice(0, COL.when);
+    }
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 function render(opts: {
     items: ReviewInboxItem[];
     rows: TuiRow[];
@@ -51,16 +80,26 @@ function render(opts: {
 }): void {
     const { items, rows, cursor, expanded, selected } = opts;
     const groups = groupByRepo(items);
+    const anyExpanded = [...expanded].some((label) => groups.some((g) => g.repoLabel === label));
     process.stdout.write('\x1b[2J\x1b[H');
     process.stdout.write(
-        `ww wb inbox — ${items.length} queued · ${groups.length} repo · ${selected.size} selected\n`,
+        `ww wb inbox — ${items.length} unpushed · ${groups.length} repo · ${selected.size} selected\n`,
     );
     process.stdout.write(
         `j/k move  space select  enter expand  r review  d dismiss  c clear-sel  q quit\n`,
     );
-    process.stdout.write(`${'─'.repeat(72)}\n`);
+    process.stdout.write(`${'─'.repeat(78)}\n`);
+    process.stdout.write(
+        `  ${pad('▽', 1)} ${pad('SEL', 3)} ${pad('REPO', COL.repo)}  ${pad('N', 3)}  ${pad('+/-', COL.diff)}\n`,
+    );
+    if (anyExpanded) {
+        process.stdout.write(
+            `      ${pad('SEL', 3)} ${pad('SHA', COL.sha)}  ${pad('AUTHOR', COL.author)}  ${pad('WHEN', COL.when)}  ${pad('+/-', COL.diff)}  ${pad('SUBJECT', COL.subject)}\n`,
+        );
+    }
+    process.stdout.write(`${'─'.repeat(78)}\n`);
     if (rows.length === 0) {
-        process.stdout.write('(empty — daemon will fill this when new commits appear)\n');
+        process.stdout.write('(empty — no unpushed commits; synced with remote)\n');
         return;
     }
     rows.forEach((row, i) => {
@@ -71,14 +110,14 @@ function render(opts: {
             const stats = `+${row.additions}/-${row.deletions}`;
             const label = row.repoLabel === '.' ? 'meta-root' : row.repoLabel;
             process.stdout.write(
-                `${focus} ${open} ${mark} ${label.padEnd(22).slice(0, 22)}  ${String(row.count).padStart(3)}  ${stats}\n`,
+                `${focus} ${open} ${mark} ${pad(label, COL.repo)}  ${String(row.count).padStart(3)}  ${pad(stats, COL.diff)}\n`,
             );
             return;
         }
         const mark = checkMark(selected.has(row.item.id));
         const stats = `+${row.item.additions ?? 0}/-${row.item.deletions ?? 0}`;
         process.stdout.write(
-            `${focus}     ${mark} ${row.item.shortSha}  ${stats.padEnd(10)} ${row.item.subject.slice(0, 42)}\n`,
+            `${focus}     ${mark} ${pad(row.item.shortSha, COL.sha)}  ${pad(row.item.author, COL.author)}  ${pad(formatWhen(row.item.committedAt), COL.when)}  ${pad(stats, COL.diff)}  ${pad(row.item.subject, COL.subject)}\n`,
         );
     });
 }
@@ -101,9 +140,18 @@ export async function runWorkbenchTui(opts: RunTuiOptions): Promise<void> {
 
     let prevCount = -1;
     let cursor = 0;
-    let items = listQueued(loadReviewInbox(opts.home));
     let expanded = new Set<string>();
     let selected = new Set<string>();
+
+    const loadUnpushed = (): ReviewInboxItem[] => {
+        const store = loadReviewInbox(opts.home);
+        if (pruneSyncedQueued(store) > 0) {
+            saveReviewInbox(store, opts.home);
+        }
+        return listQueued(store);
+    };
+
+    let items = loadUnpushed();
 
     const rowsOf = () => buildVisibleRows(groupByRepo(items), expanded);
 
@@ -130,7 +178,7 @@ export async function runWorkbenchTui(opts: RunTuiOptions): Promise<void> {
     process.stdin.resume();
 
     const refresh = () => {
-        items = listQueued(loadReviewInbox(opts.home));
+        items = loadUnpushed();
         const validIds = new Set(items.map((i) => i.id));
         selected = new Set([...selected].filter((id) => validIds.has(id)));
         const labels = new Set(items.map((i) => i.repoLabel));
