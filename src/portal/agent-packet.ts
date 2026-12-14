@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import {
+    createReadStream,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -658,6 +659,8 @@ export async function handoffPreparedPacket(
         cmdHint?: string;
         /** 非交互：直接用 default_agent / 首个探测到的 agent，不问选 */
         autoPickAgent?: boolean;
+        /** 测试可注入；生产默认打开 /dev/tty */
+        openTty?: () => NodeJS.ReadStream | null;
     },
 ): Promise<{ channel: 'agent' | 'clipboard' | 'stdout' }> {
     const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
@@ -667,7 +670,17 @@ export async function handoffPreparedPacket(
         const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
         template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
     } else if (options.length > 1) {
-        const readLine = createLineReader(io.stdin ?? process.stdin);
+        const input = resolveAskInput(io.stdin, io.openTty);
+        if (!input) {
+            io.stdout.write('（跳过 agent 选择：无可用输入）\n');
+            const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
+            return handoffPacket(packet, null, {
+                stdout: io.stdout,
+                packetPath,
+                workspaceRoot: io.workspaceRoot,
+            });
+        }
+        const readLine = createLineReader(input);
         const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
         io.stdout.write('可用 agent：\n');
         options.forEach((o, i) => {
@@ -678,6 +691,15 @@ export async function handoffPreparedPacket(
         });
         io.stdout.write(`选择 [${defaultIdx + 1}]: `);
         const sel = await readLine();
+        if (sel == null) {
+            io.stdout.write('（跳过 agent 选择：输入结束）\n');
+            const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
+            return handoffPacket(packet, null, {
+                stdout: io.stdout,
+                packetPath,
+                workspaceRoot: io.workspaceRoot,
+            });
+        }
         const trimmed = sel.trim();
         if (trimmed === '') {
             template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
@@ -708,6 +730,8 @@ export async function promptAndHandoff(
         stdout: { write(s: string): boolean };
         stdin?: NodeJS.ReadStream;
         probe?: (cmd: string) => boolean;
+        /** 测试可注入；生产默认打开 /dev/tty */
+        openTty?: () => NodeJS.ReadStream | null;
     },
 ): Promise<void> {
     const warnings = envelope.warnings ?? [];
@@ -732,9 +756,15 @@ export async function promptAndHandoff(
     }
     const askVerb = slowOnly ? '优化' : '处理';
     io.stdout.write(`\n⚠ ${reason}——是否交给 agent ${askVerb}？[Y/n] `);
-    const readLine = createLineReader(io.stdin ?? process.stdin);
+    const input = resolveAskInput(io.stdin, io.openTty);
+    if (!input) {
+        io.stdout.write('（跳过 agent 移交）\n');
+        return;
+    }
+    const readLine = createLineReader(input);
     const answer = await readLine();
-    if (answer && !/^(y|yes)?$/i.test(answer.trim())) {
+    // null = EOF / 不可用 → 跳过；空串 = 回车默认 Y
+    if (answer == null || !/^(y|yes)?$/i.test(answer.trim())) {
         io.stdout.write('（跳过 agent 移交）\n');
         return;
     }
@@ -756,6 +786,10 @@ export async function promptAndHandoff(
         });
         io.stdout.write(`选择 [${defaultIdx + 1}]: `);
         const sel = await readLine();
+        if (sel == null) {
+            io.stdout.write('（跳过 agent 移交）\n');
+            return;
+        }
         const trimmed = sel.trim();
         if (trimmed === '') {
             template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
@@ -775,10 +809,59 @@ export async function promptAndHandoff(
     });
 }
 
-/** 按行排队读 stdin（一次 chunk 可能带多行答案，如 'y\n1\n'） */
-function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string> {
+/** stdin 是否还能继续读（子进程 inherit TTY 退出后常变 ended/destroyed） */
+export function isReadableAlive(stream: NodeJS.ReadStream): boolean {
+    if (stream.destroyed || stream.readableEnded) {
+        return false;
+    }
+    const state = (stream as NodeJS.ReadStream & { _readableState?: { ended?: boolean } })
+        ._readableState;
+    if (state?.ended) {
+        return false;
+    }
+    return true;
+}
+
+/** 打开控制终端；失败返回 null（无 TTY / 沙箱等） */
+export function openDevTty(): NodeJS.ReadStream | null {
+    try {
+        if (!existsSync('/dev/tty')) {
+            return null;
+        }
+        // fs.ReadStream 与 NodeJS.ReadStream 结构兼容，供 createLineReader 使用
+        return createReadStream('/dev/tty') as unknown as NodeJS.ReadStream;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 选提问用的输入流：
+ * - preferred（或 process.stdin）仍可读 → 用之（测试注入活流时不会碰 /dev/tty）
+ * - 已 ended/destroyed → 回退 openTty（生产 = /dev/tty；测试可注入）
+ */
+export function resolveAskInput(
+    preferred: NodeJS.ReadStream | undefined,
+    openTty: () => NodeJS.ReadStream | null = openDevTty,
+): NodeJS.ReadStream | null {
+    const candidate = preferred ?? process.stdin;
+    if (isReadableAlive(candidate)) {
+        return candidate;
+    }
+    return openTty();
+}
+
+/**
+ * 按行排队读输入（一次 chunk 可能带多行答案，如 'y\n1\n'）。
+ * 返回 null 表示 EOF / 流不可用（勿当默认 Y）。
+ */
+function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string | null> {
+    if (!isReadableAlive(stdin)) {
+        return () => Promise.resolve(null);
+    }
     let buf = '';
-    const waiters: Array<{ resolve: (s: string) => void }> = [];
+    let ended = false;
+    const waiters: Array<{ resolve: (s: string | null) => void }> = [];
     const pump = () => {
         while (waiters.length > 0) {
             const i = buf.indexOf('\n');
@@ -790,22 +873,31 @@ function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string> {
             waiters.shift()?.resolve(line);
         }
     };
+    const settleEof = () => {
+        ended = true;
+        if (buf.length > 0) {
+            buf = `${buf}\n`;
+            pump();
+        }
+        while (waiters.length > 0) {
+            waiters.shift()?.resolve(null);
+        }
+    };
     stdin.on('data', (c: Buffer | string) => {
         buf += String(c);
         pump();
     });
-    stdin.once('end', () => {
-        if (buf.length > 0) {
-            buf = `${buf}\n`;
-        }
-        pump();
-        const w = waiters.shift();
-        if (w) {
-            w.resolve('');
-        }
-    });
+    stdin.once('end', settleEof);
+    stdin.once('error', settleEof);
+    if (typeof stdin.resume === 'function') {
+        stdin.resume();
+    }
     return () =>
-        new Promise<string>((resolve) => {
+        new Promise<string | null>((resolve) => {
+            if (ended && buf.indexOf('\n') < 0) {
+                resolve(null);
+                return;
+            }
             waiters.push({ resolve });
             pump();
         });

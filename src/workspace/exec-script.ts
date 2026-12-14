@@ -149,6 +149,9 @@ export async function runWorkspaceTool(
     const colorOut = shouldColorStream(scriptOutStream, { json: jsonMode });
     const colorErr = shouldColorStream(scriptErrStream, { json: jsonMode });
     const flushPartials = interactive;
+    // Node 子进程 inherit 同一 TTY stdin 会在退出时关掉父 process.stdin（提问闪退）。
+    // bash 仍可 inherit，供 remote 等 read -p；Node 脚本（bump-sdk 等）不读 stdin。
+    const childStdin = interactive && isShell ? 'inherit' : 'ignore';
 
     return new Promise((resolve) => {
         const outWriter = createLineWriter(scriptOutStream, colorOut, flushPartials);
@@ -158,7 +161,7 @@ export async function runWorkspaceTool(
         const child = spawn(cmd, cmdArgs, {
             cwd: workspaceRoot,
             env,
-            stdio: [interactive ? 'inherit' : 'ignore', 'pipe', 'pipe'],
+            stdio: [childStdin, 'pipe', 'pipe'],
             shell: false,
         });
         // 用 utf8 解码整个流：按 chunk toString('utf8') 会在 chunk 边界截断多字节字符（如中文）
