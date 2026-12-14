@@ -25,7 +25,12 @@ export {
     workbenchCacheDir,
 } from './paths.js';
 export { buildReviewPacket } from './review-packet.js';
-export { collectCommitCandidates, type RunScanOptions, runReviewScan } from './scan.js';
+export {
+    collectCommitCandidates,
+    pruneSyncedQueued,
+    type RunScanOptions,
+    runReviewScan,
+} from './scan.js';
 export { type RunTuiOptions, runWorkbenchTui } from './tui.js';
 export {
     buildVisibleRows,

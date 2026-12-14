@@ -8,9 +8,22 @@ import {
     formatAdmissionIgnoreReason,
 } from '../admission/index.js';
 import { discoverWorkspaceRepos } from '../workspace/discover-repos.js';
+import { gitCommitIsOnUpstream } from '../workspace/git-bump.js';
 import { loadSkipFile } from '../workspace/skip-file.js';
-import { itemId, loadReviewInbox, saveReviewInbox, upsertItem } from './inbox.js';
-import type { ReviewInboxItem, ScanCommitCandidate, ScanResult } from './types.js';
+import {
+    itemId,
+    listQueued,
+    loadReviewInbox,
+    saveReviewInbox,
+    setItemStatus,
+    upsertItem,
+} from './inbox.js';
+import type {
+    ReviewInboxItem,
+    ReviewInboxStore,
+    ScanCommitCandidate,
+    ScanResult,
+} from './types.js';
 
 const DEFAULT_CAP = 20;
 
@@ -106,15 +119,38 @@ function commitFiles(repoDir: string, sha: string): AdmissionChangedFile[] {
     return files;
 }
 
+/**
+ * Only commits not yet on the tracking remote (`@{upstream}..HEAD`).
+ * No upstream / fully synced → empty (do not dump local history).
+ * Optional review cursor further narrows to commits after the last reviewed tip.
+ */
 function resolveScanRange(repoDir: string, cursor: string | undefined, cap: number): string[] {
-    if (cursor && gitOk(repoDir, ['cat-file', '-e', `${cursor}^{commit}`]) !== null) {
-        return listShas(repoDir, `${cursor}..HEAD`, cap);
-    }
     const upstream = gitOk(repoDir, ['rev-parse', '--abbrev-ref', '@{upstream}']);
-    if (upstream) {
-        return listShas(repoDir, '@{upstream}..HEAD', cap);
+    if (!upstream) {
+        return [];
     }
-    return listShas(repoDir, 'HEAD', cap);
+    let shas = listShas(repoDir, '@{upstream}..HEAD', cap);
+    if (cursor && gitOk(repoDir, ['cat-file', '-e', `${cursor}^{commit}`]) !== null) {
+        const afterCursor = new Set(listShas(repoDir, `${cursor}..HEAD`, Math.max(cap * 2, 40)));
+        shas = shas.filter((sha) => afterCursor.has(sha));
+    }
+    return shas;
+}
+
+/** Mark queued items that are already on upstream as done (synced — hide from inbox). */
+export function pruneSyncedQueued(store: ReviewInboxStore): number {
+    let n = 0;
+    for (const item of listQueued(store)) {
+        if (!item.repoDir) {
+            continue;
+        }
+        if (gitCommitIsOnUpstream(item.repoDir, item.sha) !== 'on-upstream') {
+            continue;
+        }
+        setItemStatus(store, item.id, 'done');
+        n += 1;
+    }
+    return n;
 }
 
 export function collectCommitCandidates(
@@ -173,6 +209,7 @@ export function runReviewScan(opts: RunScanOptions): ScanResult {
         ...((skip.skip?.wt as string[] | undefined) ?? []),
     ];
     const store = loadReviewInbox(opts.home);
+    const prunedSynced = pruneSyncedQueued(store);
     const known = new Set(store.items.map((i) => i.id));
     const candidates = collectCommitCandidates(opts.workspaceRoot, {
         cursors: store.cursors,
@@ -241,6 +278,7 @@ export function runReviewScan(opts: RunScanOptions): ScanResult {
         queued,
         skipped,
         alreadyKnown,
+        prunedSynced,
         newQueuedIds,
         items: touched,
     };

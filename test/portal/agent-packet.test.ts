@@ -19,11 +19,13 @@ import {
     buildRerunCommand,
     detectAgentOptions,
     handoffPacket,
+    isReadableAlive,
     parseBulkImpactFromTails,
     promptAndHandoff,
     readAgentCmd,
     readAgentConfig,
     renderAgentPacket,
+    resolveAskInput,
     resolveDefaultAgentIndex,
     shouldPromptAgent,
     writePacketFile,
@@ -568,4 +570,77 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
         expect(chunks.join('')).toContain('跳过 agent 移交');
         expect(existsSync(join(root, 'got.txt'))).toBe(false);
     }, 15_000);
+
+    it('stdin 已 ended 且无 tty：不挂起、不默认移交', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        stdin.end();
+        await new Promise<void>((r) => setImmediate(r));
+        expect(isReadableAlive(stdin)).toBe(false);
+
+        const chunks: string[] = [];
+        await promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            openTty: () => null,
+            probe: () => false,
+        });
+        expect(chunks.join('')).toContain('跳过 agent 移交');
+        expect(existsSync(join(root, 'got.txt'))).toBe(false);
+    }, 15_000);
+
+    it('stdin 已 ended：openTty 注入替代流后可答 y 并移交', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
+        );
+        const dead = new PassThrough() as unknown as NodeJS.ReadStream;
+        dead.end();
+        await new Promise<void>((r) => setImmediate(r));
+
+        const tty = new PassThrough() as unknown as NodeJS.ReadStream;
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin: dead,
+            openTty: () => tty,
+            probe: () => false,
+        });
+        tty.write('y\n');
+        await p;
+        expect(chunks.join('')).not.toContain('跳过 agent 移交');
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+    }, 15_000);
+});
+
+describe('resolveAskInput', () => {
+    it('活流直接返回；死流回退 openTty', () => {
+        const live = new PassThrough() as unknown as NodeJS.ReadStream;
+        expect(resolveAskInput(live, () => null)).toBe(live);
+
+        const dead = new PassThrough() as unknown as NodeJS.ReadStream;
+        dead.destroy();
+        const fallback = new PassThrough() as unknown as NodeJS.ReadStream;
+        expect(resolveAskInput(dead, () => fallback)).toBe(fallback);
+        expect(resolveAskInput(dead, () => null)).toBeNull();
+    });
 });
