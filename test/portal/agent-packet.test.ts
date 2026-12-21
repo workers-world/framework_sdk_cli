@@ -519,6 +519,63 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
         expect(readFileSync(join(root2, 'got-enter.txt'), 'utf8')).toContain('exit_code: 1');
     }, 15_000);
 
+    it('TTY：方向键选择 agent，回车确认，不要求输入编号', async () => {
+        const root = tmpRoot();
+        temps.push(root);
+        writeFileSync(
+            join(root, AGENT_CONFIG_FILENAME),
+            JSON.stringify({
+                default_agent: 'opencode',
+                agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}`,
+            }),
+        );
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream & {
+            isTTY: boolean;
+            isRaw: boolean;
+            setRawMode: (mode: boolean) => void;
+        };
+        stdin.isTTY = true;
+        stdin.isRaw = false;
+        stdin.setRawMode = (mode: boolean) => {
+            stdin.isRaw = mode;
+        };
+        const chunks: string[] = [];
+        const p = promptAndHandoff(failedEnvelope(), {
+            workspaceRoot: root,
+            stdout: {
+                isTTY: true,
+                write: (s: string) => {
+                    chunks.push(s);
+                    return true;
+                },
+            },
+            stdin,
+            probe: (c) => c === 'opencode',
+        });
+        stdin.write('y\n');
+        const start = Date.now();
+        while (!chunks.join('').includes('可用 agent')) {
+            if (Date.now() - start > 2000) {
+                throw new Error('timeout waiting for agent list');
+            }
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(chunks.join('')).not.toContain('选择 [');
+        expect(chunks.join('')).toContain('❯ opencode（终端）（默认）');
+        // 默认 opencode = 第 2 项；↓ 绕回 agent_cmd 后回车
+        stdin.write('\x1b[B');
+        const moved = Date.now();
+        while (!chunks.join('').includes('❯ agent_cmd')) {
+            if (Date.now() - moved > 2000) {
+                throw new Error('timeout waiting for arrow move');
+            }
+            await new Promise((r) => setTimeout(r, 10));
+        }
+        stdin.write('\r');
+        await p;
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+    }, 15_000);
+
     it('仅一个 agent：不再问选择，直接拉起', async () => {
         const root = tmpRoot();
         temps.push(root);

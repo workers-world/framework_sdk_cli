@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import {
-    createReadStream,
+    closeSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
+    openSync,
     readdirSync,
     readFileSync,
     rmSync,
@@ -12,8 +13,10 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isatty, ReadStream as TtyReadStream } from 'node:tty';
 import type { ProcessEnvelope } from '../envelope/index.js';
 import { classifyCommandFamily, hasSlowCommandWarning, SLOW_COMMAND_PREFIX } from './slow-warn.js';
+import { canUseArrowSelect, selectWithArrows } from './tty-select.js';
 
 /** 反馈包硬上限（bytes；超出截断并指向重跑） */
 const PACKET_MAX_BYTES = 24 * 1024;
@@ -596,6 +599,62 @@ export function resolveDefaultAgentIndex(
     return 0;
 }
 
+function formatAgentOptionLabel(
+    option: AgentOption,
+    index: number,
+    defaultIdx: number,
+    defaultAgent: string | null,
+): string {
+    const mark = index === defaultIdx && defaultAgent ? '（默认）' : '';
+    const via = option.via === 'config' ? '（agent_cmd）' : '';
+    return `${option.name}${via}${mark}`;
+}
+
+/**
+ * 多候选时选一项：TTY 用方向键；否则回退编号输入（测试 / 非 TTY 流）。
+ * 返回 0-based 下标；取消 / EOF → null。
+ */
+async function pickAgentIndex(
+    options: AgentOption[],
+    defaultIdx: number,
+    defaultAgent: string | null,
+    input: NodeJS.ReadStream,
+    stdout: { write(s: string): boolean; isTTY?: boolean },
+    readLine: () => Promise<string | null>,
+    closeLineReader: () => void,
+): Promise<number | null> {
+    stdout.write('可用 agent：\n');
+    if (canUseArrowSelect(input)) {
+        closeLineReader();
+        const items = options.map((o, i) => ({
+            label: formatAgentOptionLabel(o, i, defaultIdx, defaultAgent),
+        }));
+        return selectWithArrows({
+            items,
+            defaultIndex: defaultIdx,
+            stdin: input,
+            stdout,
+        });
+    }
+    options.forEach((o, i) => {
+        stdout.write(`  ${i + 1}. ${formatAgentOptionLabel(o, i, defaultIdx, defaultAgent)}\n`);
+    });
+    stdout.write(`选择 [${defaultIdx + 1}]: `);
+    const sel = await readLine();
+    if (sel == null) {
+        return null;
+    }
+    const trimmed = sel.trim();
+    if (trimmed === '') {
+        return defaultIdx;
+    }
+    const idx = Number.parseInt(trimmed, 10);
+    if (Number.isInteger(idx) && options[idx - 1]) {
+        return idx - 1;
+    }
+    return defaultIdx;
+}
+
 /**
  * 移交：用选定的 agent 模板拉起（{prompt} 替换为包；stdio inherit 交互接管）；
  * 模板为 null（无可用 agent）→ 剪贴板 + stdout 打印（fallback）。
@@ -680,18 +739,18 @@ export async function handoffPreparedPacket(
                 workspaceRoot: io.workspaceRoot,
             });
         }
-        const readLine = createLineReader(input);
+        const lineReader = createLineReader(input);
         const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
-        io.stdout.write('可用 agent：\n');
-        options.forEach((o, i) => {
-            const mark = i === defaultIdx && cfg.default_agent ? '（默认）' : '';
-            io.stdout.write(
-                `  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}${mark}\n`,
-            );
-        });
-        io.stdout.write(`选择 [${defaultIdx + 1}]: `);
-        const sel = await readLine();
-        if (sel == null) {
+        const picked = await pickAgentIndex(
+            options,
+            defaultIdx,
+            cfg.default_agent,
+            input,
+            io.stdout,
+            lineReader.read,
+            lineReader.close,
+        );
+        if (picked == null) {
             io.stdout.write('（跳过 agent 选择：输入结束）\n');
             const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
             return handoffPacket(packet, null, {
@@ -700,15 +759,11 @@ export async function handoffPreparedPacket(
                 workspaceRoot: io.workspaceRoot,
             });
         }
-        const trimmed = sel.trim();
-        if (trimmed === '') {
-            template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
-        } else {
-            const idx = Number.parseInt(trimmed, 10);
-            const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
-            template =
-                picked?.template ?? options[defaultIdx]?.template ?? options[0]?.template ?? null;
-        }
+        template =
+            options[picked]?.template ??
+            options[defaultIdx]?.template ??
+            options[0]?.template ??
+            null;
     }
     const packetPath = writePacketFile(io.workspaceRoot, packet, io.cmdHint ?? 'wb-review');
     return handoffPacket(packet, template, {
@@ -761,15 +816,15 @@ export async function promptAndHandoff(
         io.stdout.write('（跳过 agent 移交）\n');
         return;
     }
-    const readLine = createLineReader(input);
-    const answer = await readLine();
+    const lineReader = createLineReader(input);
+    const answer = await lineReader.read();
     // null = EOF / 不可用 → 跳过；空串 = 回车默认 Y
     if (answer == null || !/^(y|yes)?$/i.test(answer.trim())) {
         io.stdout.write('（跳过 agent 移交）\n');
         return;
     }
     // agent 选择：多个可用（agent_cmd + 探测命中的 CLI）时列出让用户选；仅一个直接用
-    // 默认项来自 .ww-agent.json default_agent（稳定 id）；回车取默认，勿记展示序号
+    // 默认项来自 .ww-agent.json default_agent（稳定 id）；TTY 方向键，回车取当前高亮
     const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
     const options = detectAgentOptions(cfg.agent_cmd, io.probe);
     let template: string | null = null;
@@ -777,28 +832,24 @@ export async function promptAndHandoff(
         template = options[0].template;
     } else if (options.length > 1) {
         const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
-        io.stdout.write('可用 agent：\n');
-        options.forEach((o, i) => {
-            const mark = i === defaultIdx && cfg.default_agent ? '（默认）' : '';
-            io.stdout.write(
-                `  ${i + 1}. ${o.name}${o.via === 'config' ? '（agent_cmd）' : ''}${mark}\n`,
-            );
-        });
-        io.stdout.write(`选择 [${defaultIdx + 1}]: `);
-        const sel = await readLine();
-        if (sel == null) {
+        const picked = await pickAgentIndex(
+            options,
+            defaultIdx,
+            cfg.default_agent,
+            input,
+            io.stdout,
+            lineReader.read,
+            lineReader.close,
+        );
+        if (picked == null) {
             io.stdout.write('（跳过 agent 移交）\n');
             return;
         }
-        const trimmed = sel.trim();
-        if (trimmed === '') {
-            template = options[defaultIdx]?.template ?? options[0]?.template ?? null;
-        } else {
-            const idx = Number.parseInt(trimmed, 10);
-            const picked = Number.isInteger(idx) ? options[idx - 1] : undefined;
-            template =
-                picked?.template ?? options[defaultIdx]?.template ?? options[0]?.template ?? null;
-        }
+        template =
+            options[picked]?.template ??
+            options[defaultIdx]?.template ??
+            options[0]?.template ??
+            null;
     }
     const packet = renderAgentPacket(envelope, io.workspaceRoot);
     const packetPath = writePacketFile(io.workspaceRoot, packet, envelope.meta.command);
@@ -822,14 +873,18 @@ export function isReadableAlive(stream: NodeJS.ReadStream): boolean {
     return true;
 }
 
-/** 打开控制终端；失败返回 null（无 TTY / 沙箱等） */
+/** 打开控制终端；失败返回 null（无 TTY / 沙箱等）。用 tty.ReadStream 才能 setRawMode / 方向键。 */
 export function openDevTty(): NodeJS.ReadStream | null {
     try {
         if (!existsSync('/dev/tty')) {
             return null;
         }
-        // fs.ReadStream 与 NodeJS.ReadStream 结构兼容，供 createLineReader 使用
-        return createReadStream('/dev/tty') as unknown as NodeJS.ReadStream;
+        const fd = openSync('/dev/tty', 'r');
+        if (!isatty(fd)) {
+            closeSync(fd);
+            return null;
+        }
+        return new TtyReadStream(fd);
     } catch {
         return null;
     }
@@ -854,13 +909,23 @@ export function resolveAskInput(
 /**
  * 按行排队读输入（一次 chunk 可能带多行答案，如 'y\n1\n'）。
  * 返回 null 表示 EOF / 流不可用（勿当默认 Y）。
+ * close：卸掉 data 监听，把 stdin 交给方向键选择（勿当 EOF）。
  */
-function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string | null> {
+function createLineReader(stdin: NodeJS.ReadStream): {
+    read: () => Promise<string | null>;
+    close: () => void;
+} {
     if (!isReadableAlive(stdin)) {
-        return () => Promise.resolve(null);
+        return {
+            read: () => Promise.resolve(null),
+            close: () => {
+                return;
+            },
+        };
     }
     let buf = '';
     let ended = false;
+    let closed = false;
     const waiters: Array<{ resolve: (s: string | null) => void }> = [];
     const pump = () => {
         while (waiters.length > 0) {
@@ -883,23 +948,35 @@ function createLineReader(stdin: NodeJS.ReadStream): () => Promise<string | null
             waiters.shift()?.resolve(null);
         }
     };
-    stdin.on('data', (c: Buffer | string) => {
+    const onData = (c: Buffer | string) => {
         buf += String(c);
         pump();
-    });
+    };
+    stdin.on('data', onData);
     stdin.once('end', settleEof);
     stdin.once('error', settleEof);
     if (typeof stdin.resume === 'function') {
         stdin.resume();
     }
-    return () =>
-        new Promise<string | null>((resolve) => {
-            if (ended && buf.indexOf('\n') < 0) {
-                resolve(null);
+    return {
+        read: () =>
+            new Promise<string | null>((resolve) => {
+                if (closed || (ended && buf.indexOf('\n') < 0)) {
+                    resolve(null);
+                    return;
+                }
+                waiters.push({ resolve });
+                pump();
+            }),
+        close: () => {
+            if (closed) {
                 return;
             }
-            waiters.push({ resolve });
-            pump();
-        });
+            closed = true;
+            stdin.off('data', onData);
+            stdin.off('end', settleEof);
+            stdin.off('error', settleEof);
+        },
+    };
 }
 // probe
