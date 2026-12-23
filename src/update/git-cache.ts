@@ -75,42 +75,6 @@ function gitDirs(repo: string): { gitDir: string; commonDir: string } | null {
     return { gitDir, commonDir };
 }
 
-export function readGitHead(repo: string): { sha: string; branch: string | null } | null {
-    const dirs = gitDirs(repo);
-    if (!dirs) {
-        return null;
-    }
-    const head = readText(join(dirs.gitDir, 'HEAD'))?.trim();
-    if (!head) {
-        return null;
-    }
-    if (/^[0-9a-f]{40,64}$/.test(head)) {
-        return { sha: head, branch: null };
-    }
-    const m = /^ref:\s*(\S+)$/.exec(head);
-    if (!m) {
-        return null;
-    }
-    const ref = m[1];
-    const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null;
-    for (const dir of [dirs.gitDir, dirs.commonDir]) {
-        const loose = readText(join(dir, ref))?.trim();
-        if (loose && /^[0-9a-f]{40,64}$/.test(loose)) {
-            return { sha: loose, branch };
-        }
-    }
-    const packed = readText(join(dirs.commonDir, 'packed-refs'));
-    if (packed) {
-        for (const line of packed.split('\n')) {
-            const [sha, name] = line.trim().split(' ');
-            if (name === ref && /^[0-9a-f]{40,64}$/.test(sha)) {
-                return { sha, branch };
-            }
-        }
-    }
-    return null;
-}
-
 export function git(
     repo: string,
     args: string[],
@@ -131,6 +95,61 @@ export function git(
         stdout: opts.raw ? (r.stdout ?? '') : (r.stdout ?? '').trim(),
         stderr: (r.stderr ?? '').trim() || (r.error ? String(r.error.message) : ''),
     };
+}
+
+const GIT_SHA_RE = /^[0-9a-f]{40,64}$/;
+/** reftable 仓的 .git/HEAD 是占位符，真 HEAD 在 .git/reftable/。 */
+const REFTABLE_HEAD_STUB = 'refs/heads/.invalid';
+
+/** files 后端直读失败（含 reftable 占位 HEAD）时问 git，两种 backend 都成立。 */
+function readGitHeadViaGit(repo: string): { sha: string; branch: string | null } | null {
+    const sha = git(repo, ['rev-parse', 'HEAD']);
+    if (!sha.ok || !GIT_SHA_RE.test(sha.stdout)) {
+        return null;
+    }
+    const sym = git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    return { sha: sha.stdout, branch: sym.ok && sym.stdout ? sym.stdout : null };
+}
+
+/**
+ * 读当前 HEAD 提交。files 后端优先直读文件；reftable 或 loose/packed 都 miss 时回退 git。
+ */
+export function readGitHead(repo: string): { sha: string; branch: string | null } | null {
+    const dirs = gitDirs(repo);
+    if (!dirs) {
+        return null;
+    }
+    const head = readText(join(dirs.gitDir, 'HEAD'))?.trim();
+    if (!head) {
+        return null;
+    }
+    if (GIT_SHA_RE.test(head)) {
+        return { sha: head, branch: null };
+    }
+    const m = /^ref:\s*(\S+)$/.exec(head);
+    if (!m) {
+        return null;
+    }
+    const ref = m[1];
+    if (ref !== REFTABLE_HEAD_STUB) {
+        const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null;
+        for (const dir of [dirs.gitDir, dirs.commonDir]) {
+            const loose = readText(join(dir, ref))?.trim();
+            if (loose && GIT_SHA_RE.test(loose)) {
+                return { sha: loose, branch };
+            }
+        }
+        const packed = readText(join(dirs.commonDir, 'packed-refs'));
+        if (packed) {
+            for (const line of packed.split('\n')) {
+                const [sha, name] = line.trim().split(' ');
+                if (name === ref && GIT_SHA_RE.test(sha)) {
+                    return { sha, branch };
+                }
+            }
+        }
+    }
+    return readGitHeadViaGit(repo);
 }
 
 export function refreshRepos(options: {
