@@ -5,6 +5,7 @@ export {
     detectAgentOptions,
     handoffPacket,
     handoffPreparedPacket,
+    isAgentHandoffDisabled,
     PACKET_DIRNAME,
     promptAndHandoff,
     readAgentConfig,

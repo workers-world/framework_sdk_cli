@@ -19,6 +19,7 @@ import {
     buildRerunCommand,
     detectAgentOptions,
     handoffPacket,
+    isAgentHandoffDisabled,
     isReadableAlive,
     parseBulkImpactFromTails,
     promptAndHandoff,
@@ -445,9 +446,11 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             stdin,
             probe: (c) => c === 'opencode',
         });
-        stdin.write('y\n1\n');
+        stdin.write('1\n');
         await p;
         const out = chunks.join('');
+        expect(out).toContain('默认交给 agent');
+        expect(out).not.toContain('[Y/n]');
         expect(out).toContain('可用 agent');
         expect(out).toContain('1. agent_cmd');
         expect(out).toContain('2. opencode（终端）');
@@ -480,7 +483,7 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             probe: (c) => c === 'opencode' || c === 'opencode-desktop' || c === 'cursor',
         });
         // 改选 1=agent_cmd（避免真跑 open deeplink）；仍校验默认提示为 [4]
-        stdin.write('y\n1\n');
+        stdin.write('1\n');
         await p;
         const out = chunks.join('');
         expect(out).toContain('2. opencode（终端）');
@@ -512,7 +515,7 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             stdin: stdin2,
             probe: (c) => c === 'opencode',
         });
-        stdin2.write('y\n\n');
+        stdin2.write('\n');
         await p2;
         expect(chunks2.join('')).toContain('1. agent_cmd（agent_cmd）（默认）');
         expect(chunks2.join('')).toContain('选择 [1]:');
@@ -552,7 +555,6 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             stdin,
             probe: (c) => c === 'opencode',
         });
-        stdin.write('y\n');
         const start = Date.now();
         while (!chunks.join('').includes('可用 agent')) {
             if (Date.now() - start > 2000) {
@@ -596,22 +598,20 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             stdin,
             probe: () => false,
         });
-        stdin.write('y\n');
         await p;
         expect(chunks.join('')).not.toContain('可用 agent');
         expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
     }, 15_000);
 
-    it('回答 n：跳过移交，不产生任何写盘', async () => {
+    it('WW_NO_AGENT_HANDOFF=1：跳过移交，不产生任何写盘', async () => {
         const root = tmpRoot();
         temps.push(root);
         writeFileSync(
             join(root, AGENT_CONFIG_FILENAME),
             JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
         );
-        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
         const chunks: string[] = [];
-        const p = promptAndHandoff(failedEnvelope(), {
+        await promptAndHandoff(failedEnvelope(), {
             workspaceRoot: root,
             stdout: {
                 write: (s: string) => {
@@ -619,16 +619,16 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
                     return true;
                 },
             },
-            stdin,
             probe: () => false,
+            env: { WW_NO_AGENT_HANDOFF: '1' },
         });
-        stdin.write('n\n');
-        await p;
-        expect(chunks.join('')).toContain('跳过 agent 移交');
+        expect(chunks.join('')).toContain('WW_NO_AGENT_HANDOFF');
         expect(existsSync(join(root, 'got.txt'))).toBe(false);
+        expect(isAgentHandoffDisabled({ WW_NO_AGENT_HANDOFF: '1' })).toBe(true);
+        expect(isAgentHandoffDisabled({})).toBe(false);
     }, 15_000);
 
-    it('stdin 已 ended 且无 tty：不挂起、不默认移交', async () => {
+    it('仅一个 agent 且 stdin 已 ended：仍默认移交，不挂起', async () => {
         const root = tmpRoot();
         temps.push(root);
         writeFileSync(
@@ -653,24 +653,23 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
             openTty: () => null,
             probe: () => false,
         });
-        expect(chunks.join('')).toContain('跳过 agent 移交');
-        expect(existsSync(join(root, 'got.txt'))).toBe(false);
+        expect(chunks.join('')).not.toContain('跳过 agent 移交');
+        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
     }, 15_000);
 
-    it('stdin 已 ended：openTty 注入替代流后可答 y 并移交', async () => {
+    it('多个 agent 且 stdin 已 ended、无 tty：不挂起、不默认移交', async () => {
         const root = tmpRoot();
         temps.push(root);
         writeFileSync(
             join(root, AGENT_CONFIG_FILENAME),
             JSON.stringify({ agent_cmd: `cat '{prompt_file}' > ${join(root, 'got.txt')}` }),
         );
-        const dead = new PassThrough() as unknown as NodeJS.ReadStream;
-        dead.end();
+        const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
+        stdin.end();
         await new Promise<void>((r) => setImmediate(r));
 
-        const tty = new PassThrough() as unknown as NodeJS.ReadStream;
         const chunks: string[] = [];
-        const p = promptAndHandoff(failedEnvelope(), {
+        await promptAndHandoff(failedEnvelope(), {
             workspaceRoot: root,
             stdout: {
                 write: (s: string) => {
@@ -678,14 +677,12 @@ describe('promptAndHandoff（finish 钩子交互流）', () => {
                     return true;
                 },
             },
-            stdin: dead,
-            openTty: () => tty,
-            probe: () => false,
+            stdin,
+            openTty: () => null,
+            probe: (c) => c === 'opencode',
         });
-        tty.write('y\n');
-        await p;
-        expect(chunks.join('')).not.toContain('跳过 agent 移交');
-        expect(readFileSync(join(root, 'got.txt'), 'utf8')).toContain('exit_code: 1');
+        expect(chunks.join('')).toContain('跳过 agent 移交');
+        expect(existsSync(join(root, 'got.txt'))).toBe(false);
     }, 15_000);
 });
 
