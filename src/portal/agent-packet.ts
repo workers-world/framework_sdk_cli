@@ -42,6 +42,12 @@ export function shouldPromptAgent(envelope: ProcessEnvelope): boolean {
     return envelope.meta.exit_code !== 0 || warnings.length > 0;
 }
 
+/** 交互 TTY 失败默认移交；`WW_NO_AGENT_HANDOFF=1` 退出。`--json` / 非 TTY 仍由 runPortal 不调用本钩子。 */
+export function isAgentHandoffDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+    const v = env.WW_NO_AGENT_HANDOFF;
+    return v === '1' || v === 'true';
+}
+
 /** 读工作区根 `.ww-agent.json`；缺文件/坏 JSON → 全 null */
 export function readAgentConfig(workspaceRoot: string): AgentConfig {
     const p = join(workspaceRoot, AGENT_CONFIG_FILENAME);
@@ -774,7 +780,8 @@ export async function handoffPreparedPacket(
 }
 
 /**
- * finish 钩子：TTY 交互问一次，确认后移交。非 TTY / 用户拒绝 → 静默。
+ * finish 钩子：TTY 失败默认移交（不再问 Y/n）。`WW_NO_AGENT_HANDOFF=1` 退出。
+ * 多 agent 仍选一次；仅一个直接拉起。Cursor 客户端走 deeplink，提示词只含包路径。
  * @param {ProcessEnvelope} envelope
  * @param {{ workspaceRoot: string | null; stdout: { write(s: string): boolean }; stdin?: NodeJS.ReadStream }} io
  */
@@ -787,8 +794,13 @@ export async function promptAndHandoff(
         probe?: (cmd: string) => boolean;
         /** 测试可注入；生产默认打开 /dev/tty */
         openTty?: () => NodeJS.ReadStream | null;
+        env?: NodeJS.ProcessEnv;
     },
 ): Promise<void> {
+    if (isAgentHandoffDisabled(io.env ?? process.env)) {
+        io.stdout.write('（WW_NO_AGENT_HANDOFF：跳过 agent 移交）\n');
+        return;
+    }
     const warnings = envelope.warnings ?? [];
     const err = envelope.error;
     const slowOnly =
@@ -810,19 +822,7 @@ export async function promptAndHandoff(
         reason = `${warnings.length} 条 warnings`;
     }
     const askVerb = slowOnly ? '优化' : '处理';
-    io.stdout.write(`\n⚠ ${reason}——是否交给 agent ${askVerb}？[Y/n] `);
-    const input = resolveAskInput(io.stdin, io.openTty);
-    if (!input) {
-        io.stdout.write('（跳过 agent 移交）\n');
-        return;
-    }
-    const lineReader = createLineReader(input);
-    const answer = await lineReader.read();
-    // null = EOF / 不可用 → 跳过；空串 = 回车默认 Y
-    if (answer == null || !/^(y|yes)?$/i.test(answer.trim())) {
-        io.stdout.write('（跳过 agent 移交）\n');
-        return;
-    }
+    io.stdout.write(`\n⚠ ${reason}——默认交给 agent ${askVerb}（WW_NO_AGENT_HANDOFF=1 可退出）\n`);
     // agent 选择：多个可用（agent_cmd + 探测命中的 CLI）时列出让用户选；仅一个直接用
     // 默认项来自 .ww-agent.json default_agent（稳定 id）；TTY 方向键，回车取当前高亮
     const cfg = readAgentConfig(io.workspaceRoot ?? process.cwd());
@@ -831,6 +831,12 @@ export async function promptAndHandoff(
     if (options.length === 1) {
         template = options[0].template;
     } else if (options.length > 1) {
+        const input = resolveAskInput(io.stdin, io.openTty);
+        if (!input) {
+            io.stdout.write('（跳过 agent 移交）\n');
+            return;
+        }
+        const lineReader = createLineReader(input);
         const defaultIdx = resolveDefaultAgentIndex(options, cfg.default_agent);
         const picked = await pickAgentIndex(
             options,

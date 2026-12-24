@@ -134,7 +134,7 @@ async function finish(
         stdout: opts.stdout,
         stderr: opts.stderr,
     });
-    // agent 移交：交互 TTY + 非成功（exit != 0 或有 warnings，含耗时超预算）时问一次；--json/测试/非 TTY 静默
+    // agent 移交：交互 TTY + 非成功时默认 handoff；WW_NO_AGENT_HANDOFF=1 / --json / 非 TTY 静默
     const out = opts.stdout ?? process.stdout;
     const interactive = !json && (out as NodeJS.WriteStream & { isTTY?: boolean }).isTTY;
     if (!opts.noExit && interactive && shouldPromptAgent(annotated)) {
