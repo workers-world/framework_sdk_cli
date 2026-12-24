@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { composeSquashCommitMessage, isBumpCommitSubject } from './bump-messages.js';
+import { healUntrackedJunk, inspectRepoDirty } from './dirty-classify.js';
 
 export interface GitRunResult {
     ok: boolean;
@@ -32,9 +33,17 @@ export function gitIsRepo(dir: string): boolean {
     return git(['rev-parse', '--git-dir'], dir).ok;
 }
 
-export function gitWorktreeClean(dir: string): boolean {
-    const r = git(['status', '--porcelain'], dir);
-    return r.ok && r.stdout === '';
+export function gitWorktreeClean(dir: string, opts: { heal?: boolean } = {}): boolean {
+    if (opts.heal !== false) {
+        healUntrackedJunk(dir);
+    }
+    return !inspectRepoDirty(dir).dirty;
+}
+
+/** 仍脏时的分桶 skip 文案（调用前宜先 gitWorktreeClean） */
+export function dirtyWorktreeSkipReason(dir: string): string {
+    const inspect = inspectRepoDirty(dir);
+    return inspect.dirty ? inspect.detail : 'dirty worktree';
 }
 
 export function gitHeadSubject(dir: string): string | null {
@@ -186,7 +195,7 @@ export function planSquashForRepo(
         return { plan: null, skipReason: 'not a git repository' };
     }
     if (!gitWorktreeClean(dir)) {
-        return { plan: null, skipReason: 'dirty worktree' };
+        return { plan: null, skipReason: dirtyWorktreeSkipReason(dir) };
     }
 
     const { commits, stopReason } = collectUnpushedBumpChainFromHead(dir);
