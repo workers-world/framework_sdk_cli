@@ -219,13 +219,35 @@ describe('agent-packet', () => {
         expect(packet).toContain('### 勿动（本包范围外，dirty skip 2）');
         expect(packet).toContain('- meta-root: dirty');
         expect(packet).toContain('merge_conflict: bulk-pull 已 `merge --abort`');
-        expect(packet).toContain('dirty: dirty skip：勿改未跟踪');
+        expect(packet).toContain('dirty: dirty skip：junk 已由 ww 处理');
         expect(packet).toContain('完整脚本日志已折叠');
         // 不再整段复述 FAIL / 不再把 outputTail 塞进 JSON
         expect(packet).not.toContain('命令输出 stdout（尾部）');
         expect(packet).not.toContain('"outputTail"');
         expect(packet).toContain('"skip"');
         expect(packet).toContain('修复后执行：`ww wt pull --exclude agent-release-kit`');
+    });
+
+    it('parseBulkImpactFromTails: 新 dirty 分桶 skip 行', () => {
+        const outputTail = [
+            'SKIP dirty: meta-root dirty (realWork=2 generated=1) docs/state-machine-audit.md, .cursor/plans/a.plan.md',
+            'summary: OK 64 (pulled 25, synced 39) | SKIP 1 | FAIL 0',
+            '  skip  meta-root: dirty (realWork=2 generated=1) docs/state-machine-audit.md, .cursor/plans/a.plan.md',
+            '',
+        ].join('\n');
+        const impact = parseBulkImpactFromTails(outputTail, '');
+        expect(impact.dirtySkips).toHaveLength(1);
+        expect(impact.dirtySkips[0]?.repo).toBe('meta-root');
+        expect(impact.dirtySkips[0]?.buckets).toBe('realWork=2 generated=1');
+
+        const failed = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
+            code: 'SCRIPT_FAILED',
+            message: 'exit 1',
+        });
+        failed.data = { id: 'pull', exitCode: 1, outputTail };
+        const packet = renderAgentPacket(failed, '/workspace/root');
+        expect(packet).toContain('- meta-root: dirty (realWork=2 generated=1)');
+        expect(packet).toContain('junk 已由 ww 处理');
     });
 
     it('buildRerunCommand: 无 argv 时仅命令；含空格参数时加引号', () => {

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { colorizeLogLine, shouldColorStream } from '../cli/color.js';
 import type { WorkspaceTool } from './catalog.js';
+import { healWorkspaceJunk } from './dirty-classify.js';
 import { applySkipArgs } from './skip-apply.js';
 
 export interface RunToolResult {
@@ -125,6 +126,18 @@ export async function runWorkspaceTool(
         },
     );
     const runArgs = applied.args;
+
+    // pull/push 先点渲 untracked junk，再交给 bash；--no-heal 跳过（bash 也不过滤 junk）
+    if ((tool.id === 'pull' || tool.id === 'push') && !runArgs.includes('--no-heal')) {
+        const dryRun = runArgs.includes('--dry-run');
+        const colorErrHeal = shouldColorStream(scriptErrStream, { json: jsonMode });
+        healWorkspaceJunk(workspaceRoot, {
+            dryRun,
+            write: (line) => {
+                scriptErrStream.write(`${colorizeLogLine(line, colorErrHeal)}\n`);
+            },
+        });
+    }
 
     const env = { ...process.env };
     if (jsonMode) {

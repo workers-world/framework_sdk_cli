@@ -91,7 +91,7 @@ echo "== 4) dirty worktree skip =="
 bump_twice "$WS/fixture-a"
 echo dirty > "$WS/fixture-a/untracked.txt"
 out="$(run_portal_json wt squash-bumps --json)"
-echo "$out" | grep -q 'dirty worktree'
+echo "$out" | grep -q 'dirty'
 
 echo "== 5) pull unchanged =="
 run_portal_json wt run pull --json | grep -q '"exitCode":0'

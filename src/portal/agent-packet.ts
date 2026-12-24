@@ -91,6 +91,8 @@ export interface BulkFailItem {
 export interface BulkSkipDirtyItem {
     repo: string;
     raw: string;
+    /** 分桶摘要，如 `realWork=2 generated=1`；旧日志可能为空 */
+    buckets?: string;
 }
 
 export interface BulkImpact {
@@ -107,7 +109,8 @@ const FAIL_KIND_HINTS: Record<BulkFailKind, string> = {
     other: '见该行 raw detail；先定位仓再处理',
 };
 
-const DIRTY_SKIP_HINT = 'dirty skip：勿改未跟踪/本地脏文件；本包范围外';
+const DIRTY_SKIP_HINT =
+    'dirty skip：junk 已由 ww 处理；勿动 remaining realWork/generated/localDev；本包范围外';
 
 /** 从 stdout/stderr 尾部解析受影响仓与 dirty skip（去重；FAIL list 优先于 stderr FAIL: 行） */
 export function parseBulkImpactFromTails(outputTail?: string, errorTail?: string): BulkImpact {
@@ -165,7 +168,14 @@ export function parseBulkImpactFromTails(outputTail?: string, errorTail?: string
             continue;
         }
         seenDirty.add(repo);
-        dirtySkips.push({ repo, raw: line.trim() });
+        const bucketMatch = line.match(
+            /\b((?:realWork|generated|localDev)=\d+(?:\s+(?:realWork|generated|localDev)=\d+)*)\b/,
+        );
+        dirtySkips.push({
+            repo,
+            raw: line.trim(),
+            ...(bucketMatch ? { buckets: bucketMatch[1] } : {}),
+        });
     }
 
     return { fails, dirtySkips };
@@ -316,7 +326,8 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
         lines.push('');
         lines.push(`### 勿动（本包范围外，dirty skip ${impact.dirtySkips.length}）`);
         for (const d of impact.dirtySkips) {
-            lines.push(`- ${d.repo}: dirty`);
+            const extra = d.buckets ? ` (${d.buckets})` : '';
+            lines.push(`- ${d.repo}: dirty${extra}`);
         }
     }
 
