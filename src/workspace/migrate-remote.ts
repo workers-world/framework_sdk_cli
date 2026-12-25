@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const LIST_TIMEOUT_MS = 60_000;
@@ -62,6 +62,44 @@ export function parseMigrateTarget(script: string): MigrateTarget | null {
     };
 }
 
+export function resolveMigrationsDir(script: string | null): string {
+    if (script) {
+        const dir = script.match(/--dir(?:=|\s+)(\S+)/);
+        if (dir) {
+            return dir[1].replace(/^\.\//, '');
+        }
+    }
+    return 'migrations';
+}
+
+export function listLocalMigrationSql(repoRoot: string, script: string | null = null): string[] {
+    const abs = path.resolve(repoRoot, resolveMigrationsDir(script));
+    if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+        return [];
+    }
+    const names: string[] = [];
+    const walk = (dir: string, prefix: string): void => {
+        for (const ent of readdirSync(dir, { withFileTypes: true })) {
+            if (ent.name.startsWith('.')) {
+                continue;
+            }
+            const next = path.join(dir, ent.name);
+            const relName = prefix ? `${prefix}/${ent.name}` : ent.name;
+            if (ent.isDirectory()) {
+                walk(next, relName);
+            } else if (ent.isFile() && ent.name.endsWith('.sql')) {
+                names.push(relName);
+            }
+        }
+    };
+    walk(abs, '');
+    return names.sort();
+}
+
+export function hasLocalMigrationSql(repoRoot: string, script: string | null = null): boolean {
+    return listLocalMigrationSql(repoRoot, script).length > 0;
+}
+
 export function parsePendingMigrationNames(output: string): string[] {
     const names: string[] = [];
     for (const line of output.split('\n')) {
@@ -77,7 +115,25 @@ export function listOutputMeansNonePending(output: string): boolean {
     if (parsePendingMigrationNames(output).length > 0) {
         return false;
     }
-    return /No migrations to apply/i.test(output) || /No migrations\b/i.test(output);
+    if (/No migrations to apply/i.test(output) || /No migrations\b/i.test(output)) {
+        return true;
+    }
+    // cf d1 migrations list 无待应用时返回 []
+    return /(^|\n)\[\](\n|$)/.test(output.trim());
+}
+
+export function pickMigrateDiagnosticLines(output: string): string {
+    const kept = output
+        .split('\n')
+        .filter((line) =>
+            /(?:ERROR|FAIL|✘|could not be found|Expected a D1|code:\s*\d+|ETIMEDOUT|timed out|Unauthorized|\b403\b|\b401\b|\b7404\b)/i.test(
+                line,
+            ),
+        );
+    if (kept.length > 0) {
+        return kept.join('\n').trim();
+    }
+    return output.trim();
 }
 
 function migrateEnv(): NodeJS.ProcessEnv {
@@ -128,32 +184,31 @@ function listArgs(target: MigrateTarget): string[] {
     return ['cf', 'd1', 'migrations', 'list', target.database, ...target.extraArgs];
 }
 
+function skippedResult(reason: string): MigrateRemoteResult {
+    return {
+        skipped: true,
+        reason,
+        listed: false,
+        pending: [],
+        applied: false,
+        ok: true,
+        output: '',
+    };
+}
+
 export function migrateRemoteAfterPush(
     repoRoot: string,
     opts: { noMigrate?: boolean } = {},
 ): MigrateRemoteResult {
     const script = readMigrateRemoteScript(repoRoot);
     if (!script) {
-        return {
-            skipped: true,
-            reason: 'no db:migrate:remote script',
-            listed: false,
-            pending: [],
-            applied: false,
-            ok: true,
-            output: '',
-        };
+        return skippedResult('no db:migrate:remote script');
+    }
+    if (!hasLocalMigrationSql(repoRoot, script)) {
+        return skippedResult('no local migration sql');
     }
     if (opts.noMigrate) {
-        return {
-            skipped: true,
-            reason: '--no-migrate',
-            listed: false,
-            pending: [],
-            applied: false,
-            ok: true,
-            output: '',
-        };
+        return skippedResult('--no-migrate');
     }
 
     const chunks: string[] = [];
@@ -175,7 +230,7 @@ export function migrateRemoteAfterPush(
                     pending: [],
                     applied: false,
                     ok: true,
-                    output: chunks.join('\n'),
+                    output: '',
                 };
             }
             if (pending.length === 0) {
@@ -196,7 +251,7 @@ export function migrateRemoteAfterPush(
             pending,
             applied: false,
             ok: false,
-            output: chunks.join('\n'),
+            output: pickMigrateDiagnosticLines(chunks.join('\n')),
             error: 'db:migrate:remote timeout (120s)',
         };
     }
@@ -207,7 +262,7 @@ export function migrateRemoteAfterPush(
             pending,
             applied: false,
             ok: false,
-            output: chunks.join('\n'),
+            output: pickMigrateDiagnosticLines(chunks.join('\n')),
             error: `db:migrate:remote failed (exit ${applied.status ?? 'null'})`,
         };
     }
@@ -217,6 +272,6 @@ export function migrateRemoteAfterPush(
         pending,
         applied: true,
         ok: true,
-        output: chunks.join('\n'),
+        output: '',
     };
 }
