@@ -4,7 +4,11 @@ import path from 'node:path';
 import { EXIT } from '../envelope/index.js';
 import type { CommandHandler } from '../portal/types.js';
 import type { WtPortalExtension } from './extensions.js';
-import { migrateRemoteAfterPush, readMigrateRemoteScript } from './migrate-remote.js';
+import {
+    hasLocalMigrationSql,
+    migrateRemoteAfterPush,
+    readMigrateRemoteScript,
+} from './migrate-remote.js';
 import { wtErr, wtOk } from './wt-envelope.js';
 import { wtWriteStderr, wtWriteStdout } from './wt-io.js';
 
@@ -199,7 +203,7 @@ function helpText(): string {
         'here-push — 对 cwd 所在 git 仓 push 当前分支（无需手写分支名）',
         '',
         '默认：先跑本地检查（有则 npm run check，再 npm test），再 git push -u origin HEAD。',
-        'push 成功后若 package.json 有 db:migrate:remote：先列出待应用 SQL，有则安装到远程 D1。',
+        'push 成功后若本地 migrations 目录有 .sql 且 package.json 有 db:migrate:remote：先列出待应用 SQL，有则安装到远程 D1。',
         'push 前自动 git fetch origin；本地落后远端时先 git merge --no-edit 合入再推。',
         '  --dry-run      只打印将 push 的仓/分支与将跑的脚本，不执行',
         '  --no-test      跳过 check/test，直接 push',
@@ -246,7 +250,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     const willCheck = !noTest && Boolean(scripts.check);
     const willTest = !noTest && Boolean(scripts.test);
     const migrateScript = readMigrateRemoteScript(repoRoot);
-    const willMigrate = Boolean(migrateScript) && !noMigrate;
+    const hasSql = Boolean(migrateScript) && hasLocalMigrationSql(repoRoot, migrateScript);
+    const willMigrate = hasSql && !noMigrate;
     const dirty = git(['status', '--porcelain'], repoRoot).stdout !== '';
     // dry-run 不动网络：用现有 origin/<branch> 本地引用估算（可能略旧）
     const stale = upstreamState(repoRoot, branch);
@@ -304,6 +309,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
             wtWriteStdout(ctx, '  migrate: skipped (--no-migrate)\n');
         } else if (!migrateScript) {
             wtWriteStdout(ctx, '  migrate: none (no package.json db:migrate:remote)\n');
+        } else if (!hasSql) {
+            wtWriteStdout(ctx, '  migrate: none (no local migration sql)\n');
         } else {
             wtWriteStdout(ctx, `  would run: npm run db:migrate:remote (${migrateScript})\n`);
         }
@@ -452,14 +459,18 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
             ...summary,
             migrate: {
                 skipped: true,
-                reason: noMigrate ? '--no-migrate' : 'no db:migrate:remote script',
+                reason: noMigrate
+                    ? '--no-migrate'
+                    : migrateScript
+                      ? 'no local migration sql'
+                      : 'no db:migrate:remote script',
             },
         });
     }
 
     wtWriteStderr(ctx, `→ 检查远程 SQL 迁移 (${label})\n`);
     const migrated = migrateRemoteAfterPush(repoRoot, { noMigrate });
-    if (migrated.output) {
+    if (!migrated.ok && migrated.output) {
         wtWriteStdout(ctx, `${migrated.output}\n`);
     }
     if (!migrated.ok) {

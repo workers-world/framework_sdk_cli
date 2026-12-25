@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -211,7 +211,9 @@ describe('ww wt here-push', () => {
                     },
                 }),
             );
-            execFileSync('git', ['add', 'package.json'], { cwd: repo.root });
+            mkdirSync(join(repo.root, 'migrations'));
+            writeFileSync(join(repo.root, 'migrations', '0001_init.sql'), 'select 1;\n');
+            execFileSync('git', ['add', 'package.json', 'migrations'], { cwd: repo.root });
             execFileSync('git', ['commit', '-m', 'add migrate script'], { cwd: repo.root });
             execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], { cwd: originRoot });
             execFileSync('git', ['remote', 'add', 'origin', originRoot], { cwd: repo.root });
@@ -239,7 +241,8 @@ describe('ww wt here-push', () => {
             expect(data.pushed).toBe(true);
             expect(data.migrate?.skipped).toBe(false);
             expect(data.migrate?.applied).toBe(true);
-            expect(data.migrate?.output ?? '').toContain('applied fixture.sql');
+            expect(existsSync(join(repo.root, 'migrated.flag'))).toBe(true);
+            expect(data.migrate?.output ?? '').not.toContain('wrangler');
         } finally {
             process.chdir(repo.root);
             for (const p of extras) {
