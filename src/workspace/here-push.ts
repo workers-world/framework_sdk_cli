@@ -4,6 +4,7 @@ import path from 'node:path';
 import { EXIT } from '../envelope/index.js';
 import type { CommandHandler } from '../portal/types.js';
 import type { WtPortalExtension } from './extensions.js';
+import { migrateRemoteAfterPush, readMigrateRemoteScript } from './migrate-remote.js';
 import { wtErr, wtOk } from './wt-envelope.js';
 import { wtWriteStderr, wtWriteStdout } from './wt-io.js';
 
@@ -172,21 +173,25 @@ function runNpm(
 function parseHerePushArgv(argv: string[]): {
     dryRun: boolean;
     noTest: boolean;
+    noMigrate: boolean;
     help: boolean;
 } {
     let dryRun = false;
     let noTest = false;
+    let noMigrate = false;
     let help = false;
     for (const a of argv) {
         if (a === '--dry-run') {
             dryRun = true;
         } else if (a === '--no-test') {
             noTest = true;
+        } else if (a === '--no-migrate') {
+            noMigrate = true;
         } else if (a === '-h' || a === '--help') {
             help = true;
         }
     }
-    return { dryRun, noTest, help };
+    return { dryRun, noTest, noMigrate, help };
 }
 
 function helpText(): string {
@@ -194,23 +199,26 @@ function helpText(): string {
         'here-push — 对 cwd 所在 git 仓 push 当前分支（无需手写分支名）',
         '',
         '默认：先跑本地检查（有则 npm run check，再 npm test），再 git push -u origin HEAD。',
+        'push 成功后若 package.json 有 db:migrate:remote：先列出待应用 SQL，有则安装到远程 D1。',
         'push 前自动 git fetch origin；本地落后远端时先 git merge --no-edit 合入再推。',
-        '  --dry-run    只打印将 push 的仓/分支与将跑的脚本，不执行',
-        '  --no-test    跳过 check/test，直接 push',
-        '  --json       进程信封输出',
+        '  --dry-run      只打印将 push 的仓/分支与将跑的脚本，不执行',
+        '  --no-test      跳过 check/test，直接 push',
+        '  --no-migrate   跳过 push 后的远程 SQL 迁移',
+        '  --json         进程信封输出',
         '',
         '替换日常：git push origin <dev_xx> → ww wt here-push',
         '',
         'examples:',
         '  ww wt here-push',
         '  ww wt here-push --no-test',
+        '  ww wt here-push --no-migrate',
         '  ww wt here-push --dry-run --json',
     ].join('\n');
 }
 
 export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     const sub = 'here-push';
-    const { dryRun, noTest, help } = parseHerePushArgv(argv);
+    const { dryRun, noTest, noMigrate, help } = parseHerePushArgv(argv);
 
     if (help) {
         wtWriteStdout(ctx, `${helpText()}\n`);
@@ -237,6 +245,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     const scripts = readNpmScripts(repoRoot);
     const willCheck = !noTest && Boolean(scripts.check);
     const willTest = !noTest && Boolean(scripts.test);
+    const migrateScript = readMigrateRemoteScript(repoRoot);
+    const willMigrate = Boolean(migrateScript) && !noMigrate;
     const dirty = git(['status', '--porcelain'], repoRoot).stdout !== '';
     // dry-run 不动网络：用现有 origin/<branch> 本地引用估算（可能略旧）
     const stale = upstreamState(repoRoot, branch);
@@ -253,6 +263,8 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
         runCheck: willCheck,
         runTest: willTest,
         skippedTests: noTest || (!willCheck && !willTest),
+        runMigrate: willMigrate,
+        migrateScript,
     };
 
     if (dryRun) {
@@ -287,6 +299,13 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
             if (willTest) {
                 wtWriteStdout(ctx, '  would run: npm test\n');
             }
+        }
+        if (noMigrate) {
+            wtWriteStdout(ctx, '  migrate: skipped (--no-migrate)\n');
+        } else if (!migrateScript) {
+            wtWriteStdout(ctx, '  migrate: none (no package.json db:migrate:remote)\n');
+        } else {
+            wtWriteStdout(ctx, `  would run: npm run db:migrate:remote (${migrateScript})\n`);
         }
         return wtOk(ctx, sub, { dryRun: true, ...plan });
     }
@@ -424,7 +443,49 @@ export const handleWtHerePush: CommandHandler = async (argv, ctx) => {
     if (!ctx.json) {
         wtWriteStdout(ctx, `OK ${label}: pushed ${branch} → origin/${branch}\n`);
     }
-    return wtOk(ctx, sub, summary);
+
+    if (!willMigrate) {
+        if (noMigrate && migrateScript) {
+            wtWriteStderr(ctx, 'NOTE: 跳过远程 SQL 迁移 (--no-migrate)\n');
+        }
+        return wtOk(ctx, sub, {
+            ...summary,
+            migrate: {
+                skipped: true,
+                reason: noMigrate ? '--no-migrate' : 'no db:migrate:remote script',
+            },
+        });
+    }
+
+    wtWriteStderr(ctx, `→ 检查远程 SQL 迁移 (${label})\n`);
+    const migrated = migrateRemoteAfterPush(repoRoot, { noMigrate });
+    if (migrated.output) {
+        wtWriteStdout(ctx, `${migrated.output}\n`);
+    }
+    if (!migrated.ok) {
+        wtWriteStderr(ctx, `${migrated.error ?? 'db:migrate:remote failed'}\n`);
+        return wtErr(
+            ctx,
+            sub,
+            EXIT.UNKNOWN,
+            {
+                code: 'MIGRATE_FAILED',
+                message: `${migrated.error ?? 'db:migrate:remote failed'}；代码已 push，请修好后重跑迁移`,
+            },
+            { ...summary, phase: 'migrate', migrate: migrated },
+        );
+    }
+    if (migrated.pending.length > 0) {
+        wtWriteStderr(
+            ctx,
+            `SQL ${label}: 已安装 ${migrated.pending.length} 个脚本（${migrated.pending.join(', ')}）\n`,
+        );
+    } else if (migrated.applied) {
+        wtWriteStderr(ctx, `SQL ${label}: db:migrate:remote 已执行\n`);
+    } else {
+        wtWriteStderr(ctx, `SQL ${label}: 无待应用迁移\n`);
+    }
+    return wtOk(ctx, sub, { ...summary, migrate: migrated });
 };
 
 export const herePushExtension: WtPortalExtension = {
@@ -434,6 +495,7 @@ export const herePushExtension: WtPortalExtension = {
     examples: [
         'ww wt here-push',
         'ww wt here-push --no-test',
+        'ww wt here-push --no-migrate',
         'ww wt here-push --dry-run',
         'ww wt here-push --json',
     ],

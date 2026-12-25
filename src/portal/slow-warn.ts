@@ -22,11 +22,15 @@ export const SLOW_WARN_BUDGETS: Array<{ match: (command: string) => boolean; ms:
         },
         {
             match: (c) => /\bwt(?:\s+run)?\s+here-push\b/.test(c),
-            ms: 180_000,
+            ms: 300_000,
         },
         {
-            match: (c) => /\bwt(?:\s+run)?\s+(pull|push)\b/.test(c),
+            match: (c) => /\bwt(?:\s+run)?\s+pull\b/.test(c),
             ms: 120_000,
+        },
+        {
+            match: (c) => /\bwt(?:\s+run)?\s+push\b/.test(c),
+            ms: 300_000,
         },
         {
             match: (c) => /\bwt(?:\s+run)?\s+bump-sdk\b/.test(c),
