@@ -19,11 +19,11 @@ describe('slow-warn budgets', () => {
     it('catalog overrides for wt tools', () => {
         expect(resolveSlowWarnMs('ww wt pull', {})).toBe(120_000);
         expect(resolveSlowWarnMs('ww wt run pull', {})).toBe(120_000);
-        expect(resolveSlowWarnMs('ww wt push --dry-run', {})).toBe(120_000);
+        expect(resolveSlowWarnMs('ww wt push --dry-run', {})).toBe(300_000);
         expect(resolveSlowWarnMs('ww wt cloc', {})).toBe(30_000);
         expect(resolveSlowWarnMs('ww wt bump-sdk', {})).toBe(60_000);
         expect(resolveSlowWarnMs('ww wt remote cursor', {})).toBe(60_000);
-        expect(resolveSlowWarnMs('ww wt here-push', {})).toBe(180_000);
+        expect(resolveSlowWarnMs('ww wt here-push', {})).toBe(300_000);
         expect(resolveSlowWarnMs('ww wt bench', {})).toBeNull();
         expect(resolveSlowWarnMs('ww wt run bench --all', {})).toBeNull();
     });

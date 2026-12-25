@@ -79,6 +79,8 @@ describe('ww wt here-push', () => {
         expect(result.ok).toBe(true);
         expect(out.text()).toContain('git push -u origin HEAD');
         expect(out.text()).toContain('--no-test');
+        expect(out.text()).toContain('--no-migrate');
+        expect(out.text()).toContain('db:migrate:remote');
     });
 
     it('dry-run 自动用当前分支且不 push', async () => {
@@ -101,6 +103,7 @@ describe('ww wt here-push', () => {
         expect(data.refspec).toBe('HEAD');
         expect(data.runCheck).toBe(true);
         expect(data.runTest).toBe(true);
+        expect((data as { runMigrate?: boolean }).runMigrate).toBe(false);
     });
 
     it('--no-test dry-run 跳过脚本', async () => {
@@ -171,6 +174,7 @@ describe('ww wt here-push', () => {
             expect(data.behind).toBe(1);
             expect(data.merged).toBe('origin/dev_00_01_00');
             expect(data.pushed).toBe(true);
+            expect((data as { migrate?: { skipped?: boolean } }).migrate?.skipped).toBe(true);
             // 远端 tip 同时含远端新提交与本地提交（merge 后推上去了）
             expect(
                 execFileSync('git', ['show', 'origin/dev_00_01_00:remote.txt'], {
@@ -182,6 +186,60 @@ describe('ww wt here-push', () => {
                     cwd: repo.root,
                 }).toString(),
             ).toContain('local');
+        } finally {
+            process.chdir(repo.root);
+            for (const p of extras) {
+                rmSync(p, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('push 成功后跑 db:migrate:remote 并展示', async () => {
+        const extras: string[] = [];
+        const originRoot = mkdtempSync(join(tmpdir(), 'ww-here-push-mig-origin-'));
+        extras.push(originRoot);
+        try {
+            writeFileSync(
+                join(repo.root, 'package.json'),
+                JSON.stringify({
+                    name: 'here-push-fixture',
+                    scripts: {
+                        check: 'node -e "process.exit(0)"',
+                        test: 'node -e "process.exit(0)"',
+                        'db:migrate:remote':
+                            "node -e \"require('fs').writeFileSync('migrated.flag','ok'); console.log('applied fixture.sql')\"",
+                    },
+                }),
+            );
+            execFileSync('git', ['add', 'package.json'], { cwd: repo.root });
+            execFileSync('git', ['commit', '-m', 'add migrate script'], { cwd: repo.root });
+            execFileSync('git', ['init', '--bare', '-b', 'dev_00_01_00'], { cwd: originRoot });
+            execFileSync('git', ['remote', 'add', 'origin', originRoot], { cwd: repo.root });
+
+            const dry = await runPortal({
+                argv: ['wt', 'here-push', '--dry-run', '--json', '--no-test'],
+                noExit: true,
+                stdout: nullIo(),
+                stderr: nullIo(),
+            });
+            expect(dry.ok).toBe(true);
+            expect((dry.data as { runMigrate?: boolean }).runMigrate).toBe(true);
+
+            const result = await runPortal({
+                argv: ['wt', 'here-push', '--json', '--no-test'],
+                noExit: true,
+                stdout: nullIo(),
+                stderr: nullIo(),
+            });
+            expect(result.ok).toBe(true);
+            const data = result.data as {
+                pushed: boolean;
+                migrate?: { applied?: boolean; skipped?: boolean; output?: string };
+            };
+            expect(data.pushed).toBe(true);
+            expect(data.migrate?.skipped).toBe(false);
+            expect(data.migrate?.applied).toBe(true);
+            expect(data.migrate?.output ?? '').toContain('applied fixture.sql');
         } finally {
             process.chdir(repo.root);
             for (const p of extras) {
