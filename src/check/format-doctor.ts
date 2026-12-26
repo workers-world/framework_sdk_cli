@@ -48,3 +48,13 @@ export function formatDoctorSummary(items: CheckRunItem[]): {
     const problemCount = items.filter((c) => c.status === 'fail' || c.status === 'warn').length;
     return { problemCount, failCount };
 }
+
+/** doctor 失败信封用：带上失败检查 id 与原文，避免只剩 “one or more checks failed”。 */
+export function summarizeDoctorFailure(items: CheckRunItem[]): string {
+    const fails = items.filter((c) => c.status === 'fail');
+    if (fails.length === 0) {
+        return 'one or more checks failed';
+    }
+    const joined = fails.map((c) => `${c.id}: ${c.message}`).join('；');
+    return joined.length > 500 ? `${joined.slice(0, 499)}…` : joined;
+}

@@ -39,6 +39,23 @@ export function runSelfUpdateSourceMode(options: RunSelfUpdateOptions): {
     return { steps, exitCode: fail ? EXIT.UNKNOWN : EXIT.OK };
 }
 
+const UPDATE_FAIL_MESSAGE_MAX = 500;
+
+/** 失败信封带上 FAIL 步骤原文，避免只剩「update had failures」这种空话。 */
+export function summarizeSelfUpdateFailure(steps: RunSelfUpdateStep[]): string {
+    const fails = steps
+        .filter((s) => s.level === 'FAIL')
+        .map((s) => s.message.trim())
+        .filter(Boolean);
+    if (fails.length === 0) {
+        return 'update had failures';
+    }
+    const joined = fails.join('；');
+    return joined.length > UPDATE_FAIL_MESSAGE_MAX
+        ? `${joined.slice(0, UPDATE_FAIL_MESSAGE_MAX - 1)}…`
+        : joined;
+}
+
 export function envelopeFromSelfUpdate(
     portal: string,
     steps: RunSelfUpdateStep[],
@@ -47,10 +64,15 @@ export function envelopeFromSelfUpdate(
     if (exitCode === EXIT.OK) {
         return okEnvelope(`${portal} update`, { steps });
     }
+    const fails = steps.filter((s) => s.level === 'FAIL');
     return errorEnvelope(
         `${portal} update`,
         exitCode,
-        { code: 'UPDATE_FAILED', message: 'update had failures' },
+        {
+            code: 'UPDATE_FAILED',
+            message: summarizeSelfUpdateFailure(steps),
+            details: fails.length > 0 ? { fails } : { steps },
+        },
         { data: { steps } },
     );
 }

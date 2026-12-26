@@ -240,6 +240,119 @@ function slimEnvelopeData(data: unknown): unknown {
     return copy;
 }
 
+const GENERIC_ERROR_MESSAGES = new Set([
+    'exit 1',
+    'update exited with errors',
+    'update had failures',
+    'one or more checks failed',
+]);
+
+function isGenericErrorMessage(message: string | undefined): boolean {
+    if (!message) {
+        return true;
+    }
+    return (
+        GENERIC_ERROR_MESSAGES.has(message.trim().toLowerCase()) ||
+        /^exit \d+$/.test(message.trim())
+    );
+}
+
+function pushUnique(lines: string[], seen: Set<string>, line: string): void {
+    const text = line.trim();
+    if (!text || seen.has(text)) {
+        return;
+    }
+    seen.add(text);
+    lines.push(text);
+}
+
+function formatUnknownDetail(value: unknown): string | null {
+    if (value == null) {
+        return null;
+    }
+    if (typeof value === 'string') {
+        return value.trim() || null;
+    }
+    try {
+        return JSON.stringify(value, null, 2);
+    } catch {
+        return String(value);
+    }
+}
+
+/**
+ * 从信封抽出异常细节：error.details、update steps、doctor 失败项、warnings。
+ * 泛化 message（exit 1 / update exited with errors）不能当唯一线索。
+ */
+export function collectPacketFailureDetails(envelope: ProcessEnvelope): string[] {
+    const lines: string[] = [];
+    const seen = new Set<string>();
+    const err = envelope.error;
+    if (err?.message && !isGenericErrorMessage(err.message)) {
+        pushUnique(lines, seen, err.message);
+    }
+    const detailsText = formatUnknownDetail(err?.details);
+    if (detailsText) {
+        for (const line of detailsText.split('\n')) {
+            pushUnique(lines, seen, line);
+        }
+    }
+
+    const data = envelope.data;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const rec = data as Record<string, unknown>;
+        if (Array.isArray(rec.steps)) {
+            for (const step of rec.steps) {
+                if (!step || typeof step !== 'object') {
+                    continue;
+                }
+                const s = step as { level?: unknown; message?: unknown };
+                const level = typeof s.level === 'string' ? s.level : '';
+                const message = typeof s.message === 'string' ? s.message : '';
+                if ((level === 'FAIL' || level === 'warn') && message) {
+                    const prefixed = /^(FAIL|warn)\s*:/i.test(message)
+                        ? message
+                        : `${level}: ${message}`;
+                    pushUnique(lines, seen, prefixed);
+                }
+            }
+        }
+        if (Array.isArray(rec.checks)) {
+            for (const check of rec.checks) {
+                if (!check || typeof check !== 'object') {
+                    continue;
+                }
+                const c = check as {
+                    id?: unknown;
+                    title?: unknown;
+                    status?: unknown;
+                    message?: unknown;
+                    details?: unknown;
+                };
+                if (c.status !== 'fail' && c.status !== 'warn') {
+                    continue;
+                }
+                const id =
+                    typeof c.id === 'string'
+                        ? c.id
+                        : typeof c.title === 'string'
+                          ? c.title
+                          : 'check';
+                const message = typeof c.message === 'string' ? c.message : '';
+                pushUnique(lines, seen, `${c.status}: ${id}${message ? `: ${message}` : ''}`);
+                const extra = formatUnknownDetail(c.details);
+                if (extra) {
+                    for (const line of extra.split('\n')) {
+                        pushUnique(lines, seen, line);
+                    }
+                }
+            }
+        }
+    }
+
+    return lines;
+}
+
 /**
  * 组装最小反馈包：命令/可复制重跑 + 结构化受影响/勿动 + 处置提示 + 去重证据 + 约束。
  * 不再把 outputTail 再塞进信封 JSON（与文本尾部重复）。
@@ -256,6 +369,7 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
     const outputTail = typeof dataObj.outputTail === 'string' ? dataObj.outputTail : undefined;
     const errorTail = typeof dataObj.errorTail === 'string' ? dataObj.errorTail : undefined;
     const impact = parseBulkImpactFromTails(outputTail, errorTail);
+    const failureDetails = collectPacketFailureDetails(envelope);
     const rerun = buildRerunCommand(meta.command, rawData);
 
     const lines: string[] = [];
@@ -263,8 +377,12 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
     lines.push(`- 命令: ${meta.command}`);
     lines.push(`- 可复制重跑: \`${rerun}\``);
     lines.push(`- exit_code: ${meta.exit_code}${err?.code ? `（${err.code}）` : ''}`);
-    if (err?.message) {
-        lines.push(`- 错误: ${err.message}`);
+    const headline =
+        err?.message && !isGenericErrorMessage(err.message)
+            ? err.message
+            : (failureDetails[0] ?? err?.message);
+    if (headline) {
+        lines.push(`- 错误: ${headline}`);
     }
     if (workspaceRoot) {
         lines.push(`- 工作区根: ${workspaceRoot}`);
@@ -346,6 +464,16 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
         }
     }
 
+    if (failureDetails.length > 0) {
+        lines.push('');
+        lines.push('### 详细报错');
+        lines.push('```text');
+        for (const l of failureDetails) {
+            lines.push(l);
+        }
+        lines.push('```');
+    }
+
     // 已抽出结构化清单时不再整段复述 stdout/stderr；解析不到时才回退贴尾部
     const structured = impact.fails.length > 0 || impact.dirtySkips.length > 0;
     if (!structured) {
@@ -363,7 +491,7 @@ export function renderAgentPacket(envelope: ProcessEnvelope, workspaceRoot: stri
         };
         tailSection('命令输出 stdout', outputTail);
         tailSection('命令输出 stderr', errorTail);
-    } else {
+    } else if (failureDetails.length === 0) {
         lines.push('');
         lines.push('### 证据');
         lines.push('- 完整脚本日志已折叠（与上表重复）；需要时重跑可复制命令查看。');

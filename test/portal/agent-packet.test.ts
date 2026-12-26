@@ -260,6 +260,30 @@ describe('agent-packet', () => {
         );
     });
 
+    it('renderAgentPacket: 泛化错误时带上 steps / details 详细报错', () => {
+        const failed = errorEnvelope('ww update', EXIT.UNKNOWN, {
+            code: 'UPDATE_FAILED',
+            message: 'update exited with errors',
+        });
+        failed.data = {
+            steps: [
+                { level: 'OK', message: 'node ok' },
+                {
+                    level: 'FAIL',
+                    message:
+                        'FAIL: R2 网络错误（fetch failed | EBADF connect EBADF 104.21.22.114:443）',
+                },
+            ],
+        };
+        const packet = renderAgentPacket(failed, '/workspace/root');
+        expect(packet).toContain('### 详细报错');
+        expect(packet).toContain('R2 网络错误');
+        expect(packet).toContain('EBADF');
+        expect(packet).toContain('- 错误: FAIL: R2 网络错误');
+        expect(packet).not.toContain('FAIL: FAIL:');
+        expect(packet).not.toContain('- 错误: update exited with errors');
+    });
+
     it('renderAgentPacket: 无法解析受影响时回退贴 stdout 尾部', () => {
         const failed = errorEnvelope('ww wt pull', EXIT.UNKNOWN, {
             code: 'SCRIPT_FAILED',
