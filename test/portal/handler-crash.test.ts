@@ -45,6 +45,9 @@ describe('runPortal handler crash guard', () => {
         expect(result.meta.exit_code).toBe(EXIT.UNKNOWN);
         expect(result.error?.code).toBe('HANDLER_CRASH');
         expect(result.error?.message).toContain('boom-xyz');
+        expect(result.error?.details).toEqual(
+            expect.objectContaining({ name: 'Error', stack: expect.any(String) }),
+        );
         // stdout 仍是合法 JSON 信封
         const parsed = JSON.parse(out.text()) as { ok: boolean; error: { code: string } };
         expect(parsed.ok).toBe(false);

@@ -4,6 +4,7 @@ import {
     discoverIssueChecks,
     formatDoctorHuman,
     runChecks,
+    summarizeDoctorFailure,
 } from '../check/index.js';
 import { passiveNotify } from '../check/passive.js';
 import {
@@ -163,9 +164,17 @@ async function safeHandler(
         return await run();
     } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
+        const details =
+            e instanceof Error
+                ? {
+                      name: e.name,
+                      stack: typeof e.stack === 'string' ? e.stack.slice(0, 2000) : undefined,
+                  }
+                : { thrown: String(e) };
         return errorEnvelope(command, EXIT.UNKNOWN, {
             code: 'HANDLER_CRASH',
             message: `handler crashed: ${message}`,
+            details,
         });
     }
 }
@@ -331,7 +340,13 @@ export async function runPortal(opts: RunPortalOptions = {}): Promise<ProcessEnv
             ? errorEnvelope(
                   `${portal} doctor`,
                   exitCode,
-                  { code: 'DOCTOR_FAILED', message: 'one or more checks failed' },
+                  {
+                      code: 'DOCTOR_FAILED',
+                      message: summarizeDoctorFailure(items),
+                      details: {
+                          fails: items.filter((c) => c.status === 'fail'),
+                      },
+                  },
                   { data: { checks: items } },
               )
             : okEnvelope(`${portal} doctor`, { checks: items });
