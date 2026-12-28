@@ -17,7 +17,7 @@ export const WORKSPACE_CATALOG: WorkspaceTool[] = [
         title: '批量拉取',
         script: 'bulk-pull-repos.sh',
         summary:
-            '并发 fetch/merge 各仓当前分支上游（无 upstream 时对齐 origin/<分支>）；成功后后台刷 bump-sdk 本机进度',
+            '并发 fetch/merge 各仓当前分支上游（无 upstream 时对齐 origin/<分支>）；成功后后台刷 bump-sdk 本机进度；到期时后台 brew update/upgrade（5 天）',
         examples: [
             'ww wt pull',
             'ww wt pull --dry-run',
