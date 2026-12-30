@@ -52,7 +52,7 @@ jobs:
     steps:
       # workflow_dispatch 用所选 ref（合入前可在 PR 分支上试跑）。
       # 其它事件的 workflow 文件在默认分支；checkout 默认分支以拿到本脚本，
-      # 发布版本另从 master commit API 读取，避免把 destin 的 version 当成已发布版本。
+      # 发布版本另从 master commit API 读取，避免把开发轨的 version 当成已发布版本。
       - uses: actions/checkout@v7
         if: github.event_name == 'workflow_dispatch'
 
